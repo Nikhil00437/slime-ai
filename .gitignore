@@ -1,0 +1,82 @@
+# Dependencies
+node_modules/
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Build output
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Runtime / user data
+slime-ai/
+.vault/
+.cache/
+.tmp/
+tmp/
+
+# Archives (not source)
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+logs/
+
+# Test / coverage
+coverage/
+.nyc_output/
+*.lcov
+
+# Bombadil test results
+test-results/
+.bombadil/
+
+# Local env
+.env
+.env.local
+.env.*.local
+
+# Backup / snapshots
+backup/
+*.bak
+*.orig
+
+.vercel
+
+# Internal planning and agent metadata
+.agents/
+ANALYSIS_REPORT.md
+CONTEXT.md
+DESIGN.md
+FUTURE.md
+PLAN.md
+PLAN_2026.md
+PRODUCT.md
+major_update_idea_*.md
+
