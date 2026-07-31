@@ -1,0 +1,16 @@
+# Crawl4AI Scraper Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core crawl4ai
+crawl4ai
+
+# Web search
+duckduckgo-search
+
+# API server
+fastapi
+uvicorn
+
+# Optional: for advanced features
+# crawl4ai[torch]    # For PyTorch-based features
+# crawl4ai[transformer]  # For Hugging Face transformers
