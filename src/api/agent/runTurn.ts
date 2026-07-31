@@ -1,0 +1,591 @@
+/**
+ * Agent Orchestrator — runTurn
+ *
+ * Drives a single Conversation turn: streams an LLM response, parses
+ * thinking + code, reduces the Block State Machine, and either recurses
+ * (when the LLM emits tool calls) or finalizes.
+ *
+ * This module is pure. It does not touch React state. All state
+ * mutations go through the `emitter` interface, which the React side
+ * (AppContext) implements. All IO (LLM streaming, tool execution, retry,
+ * memory extraction) is injected as dependencies.
+ *
+ * See docs/CHAT_FLOW.md §3.2 for the state machine transitions and
+ * §4 for the recursion/turn boundaries.
+ */
+import { parseStreamContent } from './parseStreamContent';
+import { detectCodeBlocks } from './detectCodeBlocks';
+import {
+  initialBlockState,
+  reduceBlockState,
+  type BlockState,
+} from './blockStateMachine';
+import {
+  decideToolFlowBatch,
+  getToolsRequiringApproval,
+  type ToolFlowDecision,
+} from './toolFlow';
+import type { RetryConfig } from '../retry';
+import type {
+  ChatMessage,
+  CodeBlock,
+  ProcessingStep,
+  ProviderType,
+  ToolCall,
+  ToolSettings,
+} from '../../types';
+
+/**
+ * Minimal tool shape for native API tool calling. The orchestrator only
+ * needs to know that tools have a name and a description; the full
+ * schema (parameters, etc.) is opaque to it and passed through to the
+ * LLM call.
+ */
+export interface NativeTool {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters?: unknown;
+  };
+}
+
+// ==================== Public types ====================
+
+export interface AssistantMessageDraft {
+  id: string;
+  content: string;
+  assistantSidebar: BlockState;
+  toolCalls?: ToolCall[];
+  isStreaming: boolean;
+  responseTime?: number;
+  usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+}
+
+export interface ToolResultMessage {
+  id: string;
+  role: 'tool';
+  content: string;
+  model: string;
+  provider: ProviderType;
+  timestamp: number;
+  toolCallId?: string;
+}
+
+export interface TurnEmitter {
+  /** Append the freshly-created assistant message to the conversation. */
+  appendAssistantMessage(message: AssistantMessageDraft): void;
+  /** Patch fields on the in-flight assistant message (partial). */
+  patchAssistantMessage(patch: Partial<AssistantMessageDraft>): void;
+  /** Append tool result messages to the conversation. */
+  appendToolResult(results: ToolResultMessage[]): void;
+  /** Record a new agent step entry (loop index, tool calls). */
+  recordAgentStep(stepNumber: number, toolCalls: ToolCall[]): void;
+  /** Patch the in-flight agent step with its tool results. */
+  patchAgentStepWithResults(results: ToolResultMessage[]): void;
+  /** Set the loading state. */
+  setLoading(loading: boolean): void;
+  /** Set the currently-executing tools (or null when not executing). */
+  setExecutingTools(names: string[] | null): void;
+  /** Set the user-visible error string (or null to clear). */
+  setError(message: string | null): void;
+  /** Set a transient status string (e.g. "Retrying (1/2)..."). */
+  setStatusText(text: string | null): void;
+  /**
+   * Pause the turn and ask the user for approval. Resolves with the
+   * user's choice. The React side mounts `ToolPermissionPrompt`; the
+   * orchestrator waits for the user to click Approve or Deny.
+   *
+   * - `approvedTools` — the subset of `toolCalls` the user approved
+   *   (empty if the user denied all or the prompt timed out).
+   */
+  requestToolApproval(input: {
+    toolCalls: Array<{ id: string; name: string; args: unknown }>;
+    reason: string;
+  }): Promise<{ approvedTools: string[] }>;
+}
+
+export interface StreamChatCallbacks {
+  onChunk: (text: string) => void;
+  onToolCalls?: (deltas: ToolCallDelta[]) => void;
+  onComplete: (usage?: { inputTokens: number; outputTokens: number; totalTokens: number }) => Promise<void> | void;
+  onError: (err: string) => void;
+}
+
+export interface ToolCallDelta {
+  index: number;
+  id?: string;
+  type?: string;
+  function?: { name?: string; arguments?: string };
+}
+
+export interface StreamChatArgs {
+  provider: ProviderType;
+  baseUrl: string;
+  model: string;
+  messages: ChatMessage[];
+  systemPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  apiKey: string;
+  callbacks: StreamChatCallbacks;
+  imageAttachments: unknown[];
+  nativeTools: NativeTool[];
+}
+
+export type StreamChatFn = (args: StreamChatArgs) => Promise<void>;
+
+export type ToolExecutorFn = (name: string, args: unknown) => Promise<unknown>;
+
+export interface RetryDeps {
+  getRetryConfig: (provider: ProviderType) => RetryConfig;
+  isRetryableError: (message: string, config: RetryConfig) => boolean;
+  calculateRetryDelay: (config: RetryConfig, attempt: number) => number;
+}
+
+export interface MemoryDeps {
+  shouldExtractMemory: (userContent: string) => boolean;
+  extractAndSaveUserInfo: (userContent: string, assistantContent: string) => Promise<void>;
+}
+
+export interface RunTurnInput {
+  conversationId: string;
+  assistantMessageId: string;
+  modelId: string;
+  modelProvider: ProviderType;
+  baseUrl: string;
+  apiKey: string;
+  messages: ChatMessage[];
+  systemPrompt: string;
+  temperature: number;
+  maxTokens: number;
+  imageAttachments: unknown[];
+  nativeTools: NativeTool[];
+  loopCount: number;
+  signal: AbortSignal;
+}
+
+export interface RunTurnDeps {
+  streamChat: StreamChatFn;
+  executeTool: ToolExecutorFn;
+  retry: RetryDeps;
+  memory: MemoryDeps;
+  emitter: TurnEmitter;
+  generateId: () => string;
+  /**
+   * Tool settings to consult when deciding whether a tool needs user
+   * approval. Defaults to the global `TOOL_SETTINGS` if not provided.
+   */
+  toolSettings?: Record<string, ToolSettings>;
+  /**
+   * Record a tool call outcome (success or failure) for the leveling
+   * system. Called once per executed tool. Denied/skipped tools are
+   * NOT recorded (they never ran).
+   */
+  recordLeveling?: (toolName: string, success: boolean) => void;
+}
+
+export interface RunTurnResult {
+  finished: boolean;
+  loopCount: number;
+}
+
+// ==================== runTurn ====================
+
+/**
+ * Drive one turn of a Conversation. Returns when the LLM has produced a
+ * final response (no more tool calls) or the signal aborts.
+ *
+ * Self-recursive: when the LLM emits tool calls, runTurn executes them,
+ * appends the results to the messages, and recurses.
+ */
+export async function runTurn(
+  input: RunTurnInput,
+  deps: RunTurnDeps,
+): Promise<RunTurnResult> {
+  // Abort check at the top of the loop.
+  if (input.signal.aborted) {
+    deps.emitter.setLoading(false);
+    return { finished: false, loopCount: input.loopCount };
+  }
+
+  deps.emitter.setLoading(true);
+
+  const requestStartTime = Date.now();
+  const assistantMessageId = input.assistantMessageId;
+  let blockState: BlockState = initialBlockState();
+
+  // 1. Append the empty assistant message that this turn will fill in.
+  deps.emitter.appendAssistantMessage({
+    id: assistantMessageId,
+    content: '',
+    assistantSidebar: blockState,
+    isStreaming: true,
+  });
+
+  // Closure state accumulated across the stream callbacks.
+  let assistantResponseContent = '';
+  const accumulatedToolCalls: Map<number, { id: string; name: string; arguments: string }> = new Map();
+  let detectedCodeBlocks: { id: string; language: string; code: string }[] = [];
+
+  // 2. Stream the LLM response, with retry. Each attempt shares the
+  //    same closure state, so retried turns resume cleanly.
+  const retryConfig = deps.retry.getRetryConfig(input.modelProvider);
+  let lastError = '';
+
+  for (let attempt = 0; attempt <= retryConfig.maxRetries; attempt++) {
+    try {
+      await deps.streamChat({
+        provider: input.modelProvider,
+        baseUrl: input.baseUrl,
+        model: input.modelId,
+        messages: input.messages,
+        systemPrompt: input.systemPrompt,
+        temperature: input.temperature,
+        maxTokens: input.maxTokens,
+        apiKey: input.apiKey,
+        callbacks: {
+          onChunk: (text) => {
+            if (input.signal.aborted) return;
+            assistantResponseContent += text;
+            const parsed = parseStreamContent(assistantResponseContent);
+            detectedCodeBlocks = detectCodeBlocks(parsed.content).map((b) => ({
+              id: `code-${b.index + 1}`,
+              language: b.language || 'text',
+              code: b.code,
+            }));
+            // Reduce the Block State Machine with the latest signals.
+            // Guard `parsed.thinking` to only record a thinking block
+            // once it has content.
+            if (parsed.thinking) {
+              blockState = reduceBlockState(blockState, {
+                type: 'thinking-update',
+                content: parsed.thinking,
+                isStreaming: parsed.isStreamingThinking,
+              });
+            }
+            blockState = reduceBlockState(blockState, {
+              type: 'code-blocks',
+              blocks: detectedCodeBlocks as CodeBlock[],
+              isStreaming: true,
+            });
+            deps.emitter.patchAssistantMessage({
+              content: parsed.content,
+              assistantSidebar: blockState,
+            });
+          },
+          onToolCalls: (deltas) => {
+            for (const delta of deltas) {
+              const idx = delta.index ?? 0;
+              const existing = accumulatedToolCalls.get(idx);
+              if (!existing && delta.id) {
+                accumulatedToolCalls.set(idx, {
+                  id: delta.id,
+                  name: delta.function?.name || '',
+                  arguments: delta.function?.arguments || '',
+                });
+                const steps: ProcessingStep[] = Array.from(
+                  accumulatedToolCalls.values(),
+                ).map((tc, i) => ({
+                  id: tc.id || `step-${i}`,
+                  name: tc.name,
+                  status: 'running' as const,
+                  input: tc.arguments,
+                }));
+                blockState = reduceBlockState(blockState, {
+                  type: 'tool-call-start',
+                  tools: Array.from(accumulatedToolCalls.values()).map((tc) => ({
+                    id: tc.id || deps.generateId(),
+                    type: 'function' as const,
+                    function: { name: tc.name, arguments: tc.arguments },
+                  })),
+                  steps,
+                });
+                deps.emitter.patchAssistantMessage({
+                  toolCalls: Array.from(accumulatedToolCalls.values()).map((tc) => ({
+                    id: tc.id || deps.generateId(),
+                    type: 'function' as const,
+                    function: { name: tc.name, arguments: tc.arguments },
+                  })),
+                  assistantSidebar: blockState,
+                });
+              } else if (existing) {
+                if (delta.function?.name) existing.name += delta.function.name;
+                if (delta.function?.arguments) existing.arguments += delta.function.arguments;
+                if (delta.id) existing.id = delta.id;
+              }
+            }
+          },
+          onComplete: async (usage) => {
+            const responseTime = Date.now() - requestStartTime;
+            const parsed = parseStreamContent(assistantResponseContent);
+
+            // Finalize the Block State Machine for this turn.
+            if (accumulatedToolCalls.size > 0) {
+              const completedSteps: ProcessingStep[] = Array.from(
+                accumulatedToolCalls.values(),
+              ).map((tc, i) => ({
+                id: tc.id || `step-${i}`,
+                name: tc.name,
+                status: 'completed' as const,
+                input: tc.arguments,
+              }));
+              blockState = reduceBlockState(blockState, {
+                type: 'tool-call-complete',
+                steps: completedSteps,
+              });
+            }
+            blockState = reduceBlockState(blockState, { type: 'stream-end' });
+
+            deps.emitter.patchAssistantMessage({
+              content: parsed.content,
+              assistantSidebar: blockState,
+              isStreaming: false,
+              responseTime,
+              usage,
+            });
+
+            // Collect tool calls: native first, markdown fallback.
+            let parsedToolCalls: ToolCall[] = [];
+            if (accumulatedToolCalls.size > 0) {
+              parsedToolCalls = Array.from(accumulatedToolCalls.values()).map((tc) => ({
+                id: tc.id || deps.generateId(),
+                type: 'function' as const,
+                function: { name: tc.name, arguments: tc.arguments },
+              }));
+            }
+            if (parsedToolCalls.length === 0) {
+              parsedToolCalls = parseMarkdownToolCalls(assistantResponseContent, deps.generateId);
+            }
+
+            if (parsedToolCalls.length > 0 && !input.signal.aborted) {
+              await executeToolCallsAndRecurse(
+                parsedToolCalls,
+                input,
+                deps,
+                accumulatedToolCalls,
+                blockState,
+              );
+            } else {
+              deps.emitter.setLoading(false);
+
+              // Memory extraction on the final user message.
+              const lastUserMessage = [...input.messages]
+                .reverse()
+                .find((m) => m.role === 'user');
+              if (lastUserMessage && deps.memory.shouldExtractMemory(lastUserMessage.content)) {
+                deps.memory
+                  .extractAndSaveUserInfo(lastUserMessage.content, parsed.content)
+                  .catch(() => {
+                    // best-effort, swallow errors here so they don't
+                    // surface as unhandled rejections
+                  });
+              }
+            }
+          },
+          onError: (err) => {
+            lastError = err;
+          },
+        },
+        imageAttachments: input.imageAttachments,
+        nativeTools: input.nativeTools,
+      });
+      // Success — break out of retry loop.
+      lastError = '';
+      break;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      lastError = message;
+      const isRetryable = deps.retry.isRetryableError(message, retryConfig);
+      if (attempt < retryConfig.maxRetries && isRetryable) {
+        const delay = deps.retry.calculateRetryDelay(retryConfig, attempt);
+        deps.emitter.setStatusText(`Retrying (${attempt + 1}/${retryConfig.maxRetries}) after ${delay}ms...`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+      // Non-retryable or out of retries.
+      deps.emitter.setError(message);
+      deps.emitter.setLoading(false);
+      return { finished: false, loopCount: input.loopCount };
+    }
+  }
+
+  if (lastError && !lastError.toLowerCase().includes('retrying')) {
+    deps.emitter.patchAssistantMessage({
+      isStreaming: false,
+    });
+    deps.emitter.setError(lastError);
+    deps.emitter.setLoading(false);
+  }
+
+  return { finished: true, loopCount: input.loopCount };
+}
+
+// ==================== Internals ====================
+
+/**
+ * Execute the parsed tool calls in parallel, append their results to the
+ * conversation, update the sidebar to show completion, and recurse.
+ */
+async function executeToolCallsAndRecurse(
+  parsedToolCalls: ToolCall[],
+  input: RunTurnInput,
+  deps: RunTurnDeps,
+  accumulatedToolCalls: Map<number, { id: string; name: string; arguments: string }>,
+  blockState: BlockState,
+): Promise<void> {
+  // Tool Flow: consult `decideToolFlow` to see whether the user must
+  // approve any tool call. If so, pause the turn and ask. Tools the
+  // user denies are recorded as "denied" tool results so the model can
+  // see what happened, and are NOT counted toward tool leveling.
+  const toolNames = parsedToolCalls.map((tc) => tc.function.name);
+  const flowDecision: ToolFlowDecision = decideToolFlowBatch(
+    toolNames,
+    deps.toolSettings,
+  );
+
+  let approvedToolCalls: ToolCall[] = parsedToolCalls;
+  if (flowDecision.kind === 'needs-approval' && !input.signal.aborted) {
+    const { approvedTools } = await deps.emitter.requestToolApproval({
+      toolCalls: parsedToolCalls.map((tc) => {
+        let parsedArgs: unknown = {};
+        try {
+          parsedArgs = JSON.parse(tc.function.arguments || '{}');
+        } catch {
+          parsedArgs = {};
+        }
+        return { id: tc.id, name: tc.function.name, args: parsedArgs };
+      }),
+      reason: flowDecision.reason,
+    });
+    const approvedSet = new Set(approvedTools);
+    approvedToolCalls = parsedToolCalls.filter((tc) => approvedSet.has(tc.function.name));
+  }
+
+  // Tools the user did NOT approve become "denied" tool results. This
+  // keeps the LLM in the loop (it sees what it asked for and what was
+  // blocked) without the side effect of executing them.
+  const approvedSetFinal = new Set(approvedToolCalls.map((tc) => tc.function.name));
+  const deniedResults: ToolResultMessage[] = parsedToolCalls
+    .filter((tc) => !approvedSetFinal.has(tc.function.name))
+    .map((tc) => ({
+      id: deps.generateId(),
+      role: 'tool' as const,
+      content: `[denied by user] ${tc.function.name} requires user approval and was not executed.`,
+      model: input.modelId,
+      provider: input.modelProvider,
+      timestamp: Date.now(),
+      toolCallId: tc.id,
+    }));
+
+  deps.emitter.setExecutingTools(approvedToolCalls.map((tc) => tc.function.name));
+  deps.emitter.recordAgentStep(input.loopCount + 1, parsedToolCalls);
+
+  // Execute the approved tool calls. `recordLeveling` is invoked once
+  // per executed tool, in a finally block so failures are also counted.
+  const executedResults: ToolResultMessage[] = await Promise.all(
+    approvedToolCalls.map(async (tc) => {
+      let args: unknown = {};
+      try {
+        args = JSON.parse(tc.function.arguments || '{}');
+      } catch {
+        args = {};
+      }
+      let success = false;
+      try {
+        const res = await deps.executeTool(tc.function.name, args);
+        success = true;
+        return {
+          id: deps.generateId(),
+          role: 'tool' as const,
+          content: typeof res === 'string' ? res : JSON.stringify(res),
+          model: input.modelId,
+          provider: input.modelProvider,
+          timestamp: Date.now(),
+          toolCallId: tc.id,
+        };
+      } finally {
+        deps.recordLeveling?.(tc.function.name, success);
+      }
+    }),
+  );
+
+  // Combine executed + denied results. Denied results come last so the
+  // LLM sees successful outputs first when reasoning about next steps.
+  const results: ToolResultMessage[] = [...executedResults, ...deniedResults];
+
+  deps.emitter.appendToolResult(results);
+  deps.emitter.patchAgentStepWithResults(results);
+
+  // Update sidebar with completed steps. The state machine sets
+  // activeBlock to 'processing' (the most-recent completed tool wins).
+  const completedSteps: ProcessingStep[] = parsedToolCalls.map((tc, i) => ({
+    id: tc.id || `step-${i}`,
+    name: tc.function.name,
+    status: 'completed' as const,
+    input: tc.function.arguments,
+    output: results[i]?.content || '',
+    endTime: Date.now(),
+  }));
+  const finalState = reduceBlockState(blockState, {
+    type: 'tool-call-complete',
+    steps: completedSteps,
+  });
+  deps.emitter.patchAssistantMessage({ assistantSidebar: finalState });
+
+  deps.emitter.setExecutingTools(null);
+
+  // Build the next context: the prior messages, the assistant message
+  // with its tool calls, then the tool results.
+  const assistantWithTools: ChatMessage = {
+    id: input.assistantMessageId,
+    role: 'assistant',
+    content:
+      Array.from(accumulatedToolCalls.values())
+        .map((tc) => tc.arguments)
+        .join('\n') || '',
+    model: input.modelId,
+    provider: input.modelProvider,
+    timestamp: Date.now(),
+    isStreaming: false,
+    toolCalls: parsedToolCalls,
+  };
+  const nextMessages: ChatMessage[] = [...input.messages, assistantWithTools, ...results];
+
+  // Recurse with the next iteration.
+  await runTurn(
+    {
+      ...input,
+      assistantMessageId: deps.generateId(),
+      messages: nextMessages,
+      loopCount: input.loopCount + 1,
+    },
+    deps,
+  );
+}
+
+/**
+ * Fallback: parse markdown JSON tool calls for providers that don't
+ * emit native tool-call deltas. Returns [] on parse failure.
+ */
+function parseMarkdownToolCalls(content: string, generateId: () => string): ToolCall[] {
+  try {
+    const match = content.match(/```(?:json)?\s*(\[\s*{\s*"name"[\s\S]*?\])\s*```/);
+    if (!match) return [];
+    const parsed = JSON.parse(match[1] as string);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((tc: { name?: string; tool?: string; arguments?: unknown }) => ({
+      id: generateId(),
+      type: 'function' as const,
+      function: {
+        name: tc.name || tc.tool || '',
+        arguments:
+          typeof tc.arguments === 'string'
+            ? tc.arguments
+            : JSON.stringify(tc.arguments || {}),
+      },
+    }));
+  } catch {
+    return [];
+  }
+}

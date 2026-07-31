@@ -1,0 +1,63 @@
+/**
+ * Tests for the public surface of `src/api/vault.ts`.
+ *
+ * The Vault module's deep functionality (FS Access handles,
+ * IndexedDB fallback) needs the browser environment to be
+ * bootstrapped, which is out of scope for unit tests. These
+ * tests pin down the *initial* state of the module and the cheap
+ * getters that callers depend on (e.g. AppContext's
+ * `hasFileSystemAccess` check before showing the
+ * "Connect Vault" button).
+ */
+import { describe, it, expect, beforeEach } from 'vitest';
+import {
+  getVaultState,
+  isVaultConnected,
+  isVaultFallbackMode,
+  vaultSupportsFSA,
+  hasFileSystemAccess,
+  getVaultBrowserInfo,
+  getVaultName,
+  getVaultStorageInfo,
+} from './vault';
+
+describe('vault — initial state and getters', () => {
+  beforeEach(() => {
+    // The module's currentVaultState is a singleton mutated by
+    // initVault(). We rely on it being the default here because
+    // no other test in this file calls initVault().
+  });
+
+  it('starts disconnected and not connected to any storage', () => {
+    const state = getVaultState();
+    expect(state.isConnected).toBe(false);
+    expect(state.folderName).toBeNull();
+    expect(state.storageInfo).toBeUndefined();
+  });
+
+  it('reports its disconnected status via isVaultConnected()', () => {
+    expect(isVaultConnected()).toBe(false);
+  });
+
+  it('returns null from getVaultName() before the user connects a folder', () => {
+    expect(getVaultName()).toBeNull();
+  });
+
+  it('returns null from getVaultStorageInfo() before initVault() runs', async () => {
+    expect(await getVaultStorageInfo()).toBeNull();
+  });
+
+  it('exposes cheap capability flags that callers can gate on', () => {
+    // These return the *cached* capability snapshot from
+    // browserDetection — they should be booleans, not throw.
+    expect(typeof vaultSupportsFSA()).toBe('boolean');
+    expect(typeof isVaultFallbackMode()).toBe('boolean');
+    expect(typeof hasFileSystemAccess()).toBe('boolean');
+  });
+
+  it('returns a browser info object with at least a `browser` field', () => {
+    const info = getVaultBrowserInfo();
+    expect(info).toBeDefined();
+    expect(typeof info.browser).toBe('string');
+  });
+});
