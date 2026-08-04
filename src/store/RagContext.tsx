@@ -7,9 +7,10 @@
 
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import { RagDocument, KnowledgeBase, ChunkResult, RagSearchOptions } from '../types/rag';
-import { createRagStore, RagStore } from '../api/rag/store';
+import { createRagStore, RagStore, RagStoreSnapshot, snapshotStore, restoreSnapshot } from '../api/rag/store';
 import { chunkText } from '../api/rag/chunker';
 import { Embedder, MockEmbedder, findClosestChunks } from '../api/rag/embedding';
+import { buildRagContext } from '../api/rag/retrieve';
 
 // ─── Context Type ─────────────────────────────────────────────────────────
 
@@ -22,11 +23,23 @@ interface RagContextType {
   importDocument: (file: File) => Promise<void>;
   importText: (filename: string, content: string) => Promise<void>;
   removeDocument: (id: string) => Promise<void>;
+  /** One-click ingest: import scraped pages from the vault into RAG. */
+  ingestScrapesToRag: () => Promise<number>;
 
   createKnowledgeBase: (name: string, description: string, documentIds: string[]) => Promise<void>;
   deleteKnowledgeBase: (id: string) => Promise<void>;
 
   search: (query: string, options?: Partial<RagSearchOptions>) => Promise<ChunkResult[]>;
+  /**
+   * Retrieve the top chunks of an attached knowledge base and format
+   * them into the RAG context block for the system prompt. Returns
+   * null when the KB is missing/empty or nothing matches.
+   */
+  retrieveKnowledgeBase: (kbId: string, query: string, options?: Partial<RagSearchOptions>) => Promise<string | null>;
+  /** Full store snapshot for vault backup. */
+  snapshotBackup: () => Promise<RagStoreSnapshot>;
+  /** Restore the store from a backup snapshot. */
+  restoreBackup: (snapshot: RagStoreSnapshot) => Promise<void>;
 }
 
 const RagContext = createContext<RagContextType | null>(null);
@@ -195,6 +208,64 @@ export function RagProvider({ children, _store, _embedder }: RagProviderProps) {
     return findClosestChunks(query, allChunks, embedderRef.current, options);
   }, []);
 
+  // ── Per-conversation retrieval ─────────────────────────────────────
+
+  const retrieveKnowledgeBase = useCallback(async (
+    kbId: string,
+    query: string,
+    options?: Partial<RagSearchOptions>,
+  ): Promise<string | null> => {
+    const kb = await storeRef.current.getKnowledgeBase(kbId);
+    if (!kb) return null;
+    const allChunks = await storeRef.current.getAllChunks();
+    return buildRagContext(kb, allChunks, query, embedderRef.current, options);
+  }, []);
+
+  // ── Scrape ingest (manifest-driven, idempotent) ────────────────────
+
+  const ingestScrapesToRag = useCallback(async (): Promise<number> => {
+    try {
+      const [
+        { loadScrapedPagesFromVault, getScrapeManifest, markScrapesIngested },
+      ] = await Promise.all([
+        import('../api/vault'),
+      ]);
+      const [scrapedData, manifest] = await Promise.all([
+        loadScrapedPagesFromVault(),
+        getScrapeManifest(),
+      ]);
+      const ingested = new Set(manifest.ingested);
+      const toIngest = scrapedData.filter((s) => !ingested.has(s.fileName));
+      let count = 0;
+      for (const batch of toIngest) {
+        for (const page of batch.pages) {
+          if (!page.content.trim()) continue;
+          const safeName = `${batch.query.slice(0, 40)}_${page.title.slice(0, 40)}`.replace(/[^\w\s-]/g, '');
+          await importText(`${safeName}.md`, page.content);
+          count++;
+        }
+        await markScrapesIngested([batch.fileName]);
+      }
+      return count;
+    } catch (err) {
+      console.error('Failed to ingest scrapes into RAG:', err);
+      setError(err instanceof Error ? err.message : 'Scrape ingest failed');
+      return 0;
+    }
+  }, [importText]);
+
+  // ── Backup / restore ────────────────────────────────────────────────
+
+  const snapshotBackup = useCallback(async (): Promise<RagStoreSnapshot> => {
+    return snapshotStore(storeRef.current);
+  }, []);
+
+  const restoreBackup = useCallback(async (snapshot: RagStoreSnapshot): Promise<void> => {
+    await restoreSnapshot(storeRef.current, snapshot);
+    await refreshDocuments();
+    await refreshKnowledgeBases();
+  }, [refreshDocuments, refreshKnowledgeBases]);
+
   // ── Render ───────────────────────────────────────────────────────────
 
   return (
@@ -206,9 +277,13 @@ export function RagProvider({ children, _store, _embedder }: RagProviderProps) {
       importDocument,
       importText,
       removeDocument,
+      ingestScrapesToRag,
       createKnowledgeBase,
       deleteKnowledgeBase,
       search,
+      retrieveKnowledgeBase,
+      snapshotBackup,
+      restoreBackup,
     }}>
       {children}
     </RagContext.Provider>

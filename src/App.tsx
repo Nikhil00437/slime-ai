@@ -186,7 +186,7 @@ function AppContent() {
   }, [error, setError]);
 
   return (
-    <div className="h-screen flex overflow-hidden relative">
+    <div className="h-screen flex overflow-hidden relative bg-black">
       <AmbientBackground />
       <Sidebar activeTab={tab} onTabChange={setTab} />
 

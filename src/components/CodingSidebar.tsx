@@ -28,6 +28,12 @@ import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { MermaidDiagram } from './MermaidDiagram';
 import { fixMermaidSyntax, validateAndFixMermaid } from '../utils/mermaidFixer';
+import {
+  runSandboxedCode,
+  isRunnableLanguage,
+  createBrowserSandboxDeps,
+  type SandboxResult,
+} from '../api/sandbox/sandbox';
 
 interface CodingSidebarProps {
   content: CodingBlock;
@@ -40,11 +46,36 @@ interface CodePreview {
   previewContent: string;
 }
 
+interface BlockExecution {
+  running: boolean;
+  result?: SandboxResult;
+}
+
 export function CodingSidebar({ content, compact = false }: CodingSidebarProps) {
   const [blocks, setBlocks] = useState<CodeBlock[]>(content.blocks);
   const [expandedBlocks, setExpandedBlocks] = useState<Set<string>>(new Set());
   const [previews, setPreviews] = useState<CodePreview[]>([]);
   const [copiedStates, setCopiedStates] = useState<Record<string, boolean>>({});
+  const [executions, setExecutions] = useState<Record<string, BlockExecution>>({});
+
+  // Execute a JS/TS block in the sandboxed Web Worker and surface the
+  // console output next to the code. The module never rejects; the
+  // catch is defensive only.
+  const handleRun = async (blockId: string) => {
+    const block = blocks.find(b => b.id === blockId);
+    if (!block || executions[blockId]?.running) return;
+    setExpandedBlocks(prev => new Set(prev).add(blockId));
+    setExecutions(prev => ({ ...prev, [blockId]: { running: true } }));
+    try {
+      const result = await runSandboxedCode(block.code, {}, createBrowserSandboxDeps());
+      setExecutions(prev => ({ ...prev, [blockId]: { running: false, result } }));
+    } catch (err) {
+      setExecutions(prev => ({
+        ...prev,
+        [blockId]: { running: false, result: { status: 'error', output: [], error: String(err), durationMs: 0 } },
+      }));
+    }
+  };
 
   // Auto-detect preview types for code blocks and fix Mermaid syntax
   useEffect(() => {
@@ -353,6 +384,20 @@ export function CodingSidebar({ content, compact = false }: CodingSidebarProps) 
                       {block.previewType}
                     </span>
                   )}
+                  {isRunnableLanguage(block.language) && (
+                    <button
+                      onClick={() => handleRun(blockId)}
+                      disabled={executions[blockId]?.running}
+                      title="Run in sandboxed worker"
+                      className="p-1.5 text-green-400 hover:text-green-300 rounded-lg hover:bg-green-500/10 transition-colors disabled:opacity-50"
+                    >
+                      {executions[blockId]?.running ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Play className="w-4 h-4" />
+                      )}
+                    </button>
+                  )}
                   <button
                     onClick={() => toggleBlock(blockId)}
                     className="p-1.5 text-dark-500 hover:text-dark-300 rounded-lg hover:bg-dark-700 transition-colors"
@@ -393,6 +438,8 @@ export function CodingSidebar({ content, compact = false }: CodingSidebarProps) 
                   >
                     {block.code}
                   </SyntaxHighlighter>
+
+                  {renderExecution(blockId, executions[blockId])}
 
                   {block.previewType && block.previewType !== 'text' && (
                     <div className="mt-4">
@@ -522,4 +569,60 @@ function renderPreview(block: CodeBlock, previewType: CodePreviewType) {
     default:
       return null;
   }
+}
+
+// Sandboxed execution console: running state, streamed stdout/stderr,
+// returned value, and error/timeout reporting (read-only consumer of
+// src/api/sandbox/sandbox.ts).
+function renderExecution(blockId: string, execution?: BlockExecution) {
+  if (!execution) return null;
+  if (execution.running) {
+    return (
+      <div className="mt-3 flex items-center gap-2 text-xs text-purple-400 bg-purple-500/10 border border-purple-500/20 rounded-xl px-3 py-2">
+        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        Running in sandboxed worker…
+      </div>
+    );
+  }
+  const { result } = execution;
+  if (!result) return null;
+
+  const statusClass =
+    result.status === 'ok'
+      ? 'bg-green-500/10 text-green-400'
+      : result.status === 'timeout'
+        ? 'bg-amber-500/10 text-amber-400'
+        : 'bg-red-500/10 text-red-400';
+
+  return (
+    <div className="mt-3 rounded-xl border border-dark-700 overflow-hidden">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-dark-800/60 border-b border-dark-700">
+        <span className="text-xs text-dark-400 flex items-center gap-1.5">
+          <Terminal className="w-3 h-3" />
+          Output
+        </span>
+        <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${statusClass}`}>
+          {result.status} · {result.durationMs}ms
+        </span>
+      </div>
+      <div className="text-xs font-mono p-3 max-h-48 overflow-y-auto bg-dark-950/60 space-y-0.5">
+        {result.output.map((line, i) => (
+          <div key={i} className={line.stream === 'stderr' ? 'text-amber-400' : 'text-dark-300'}>
+            {line.text}
+          </div>
+        ))}
+        {result.status === 'ok' && result.output.length === 0 && (
+          <div className="text-dark-500">(no output)</div>
+        )}
+        {result.status === 'ok' && result.value !== undefined && (
+          <div className="text-green-400">=&gt; {JSON.stringify(result.value)}</div>
+        )}
+        {result.status !== 'ok' && result.error && (
+          <div className={result.status === 'timeout' ? 'text-amber-400' : 'text-red-400'}>
+            {result.error}
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }

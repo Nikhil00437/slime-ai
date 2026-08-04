@@ -1,13 +1,17 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { ModelInfo, SidebarBlockType, AssistantSidebarContent, CodeBlock, ChatMessage, ToolCall } from '../types';
+import { ModelInfo, SidebarBlockType, AssistantSidebarContent, CodeBlock, ChatMessage, ToolCall, AUTO_MODEL } from '../types';
 import { useAppContext } from '../store/AppContext';
 import { useProviders } from '../store/ProviderContext';
 import { useConversations } from '../store/ConversationContext';
+import ReminderBell from './ReminderBell';
+import { derivePromptName } from '../api/prompts/promptLibrary';
 import { useSettings } from '../store/SettingsContext';
 import { useTools } from '../store/ToolContext';
 import { useLoop } from '../store/LoopContext';
+import { useRag } from '../store/RagContext';
 
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { ThinkingSidebar } from './ThinkingSidebar';
 import { AttachmentInput, Attachment, getCapabilityFilters, filterModelsByCapabilities } from './AttachmentInput';
 import { calculateMessageCost, formatCost, formatTokenCount } from '../api/pricing';
 import { PersonalitySelector } from './PersonalitySelector';
@@ -56,6 +60,9 @@ import {
   Command,
   Settings,
   Paperclip,
+  Volume2,
+  Database,
+  CloudOff,
 } from 'lucide-react';
 import { LoopControlPanel } from './LoopControlPanel';
 
@@ -427,12 +434,15 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     inputHistory,
     inputHistoryIndex,
     addToInputHistory,
+    addQuickPrompt,
+    removeQuickPrompt,
     isCompareMode,
     setIsCompareMode,
     compareModels,
     setCompareModels,
   } = useSettings();
   const { isExecutingTool, activeTools } = useTools();
+  const { knowledgeBases } = useRag();
   const { loopState, loopPaused, startLoop, pauseLoop, resumeLoop, cancelLoop } = useLoop();
   const {
     sendMessage,
@@ -441,11 +451,25 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     regenerateResponse,
     editLastMessage,
     retryLastMessage,
+    compareMessageWithModel,
+    pendingMessageCount,
+    flushPendingMessages,
   } = useAppContext();
 
   // Use active conversation messages directly
   const messages = activeConversation?.messages || [];
   const isStreaming = isLoading;
+
+  // Attached RAG knowledge base (per-conversation retrieval).
+  const attachedKb = knowledgeBases.find(kb => kb.id === activeConversation?.ragKnowledgeBaseId) ?? null;
+
+  const attachKnowledgeBase = (kbId: string | undefined) => {
+    if (!activeConversationId) return;
+    setConversations(prev =>
+      prev.map(c => (c.id === activeConversationId ? { ...c, ragKnowledgeBaseId: kbId } : c)),
+    );
+    setShowRagPicker(false);
+  };
 
   // Group consecutive tool messages together
   const listItems = useMemo(() => {
@@ -485,6 +509,31 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           : c
       )
     );
+  };
+
+  // Toggle read-aloud for an assistant message. Tapping the active
+  // message again stops playback (src/api/tts/tts.ts).
+  const toggleSpeak = (messageId: string, content: string) => {
+    if (speakingMessageId === messageId) {
+      ttsHandleRef.current?.cancel();
+      ttsHandleRef.current = null;
+      setSpeakingMessageId(null);
+      return;
+    }
+    ttsHandleRef.current?.cancel();
+    if (!content.trim()) return;
+    void import('../api/tts/tts').then((tts) => {
+      if (!tts.isSpeechSynthesisSupported()) return;
+      const handle = tts.speakText(content, {
+        onDone: () => {
+          ttsHandleRef.current = null;
+          setSpeakingMessageId(null);
+        },
+      }, tts.createBrowserTtsDeps());
+      if (handle.chunks === 0) return;
+      ttsHandleRef.current = handle;
+      setSpeakingMessageId(messageId);
+    });
   };
 
   const renderCompareResponses = (message: ChatMessage) => {
@@ -661,10 +710,22 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const [editContent, setEditContent] = useState('');
   const [_showMessageMenu, _setShowMessageMenu] = useState<string | null>(null);
   const [_copiedMessageId, _setCopiedMessageId] = useState<string | null>(null);
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const ttsHandleRef = useRef<{ cancel(): void } | null>(null);
+  const [compareMenuMessageId, setCompareMenuMessageId] = useState<string | null>(null);
   const [showConvMenu, setShowConvMenu] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState('');
   const [showQuickPrompts, setShowQuickPrompts] = useState(false);
+  const [promptName, setPromptName] = useState('');
+  const [showRagPicker, setShowRagPicker] = useState(false);
+
+  const saveQuickPrompt = () => {
+    const content = input.trim();
+    if (!content) return;
+    addQuickPrompt(promptName.trim() || derivePromptName(content), content);
+    setPromptName('');
+  };
   const [showNewMessages, setShowNewMessages] = useState(false);
   const [showTemperature, setShowTemperature] = useState(false);
   const [showSystemPrompt, setShowSystemPrompt] = useState(false);
@@ -680,7 +741,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     const allModels = providers.flatMap(p => p.models || []);
     const favorites = allModels.filter(m => m.isFavorite);
     const nonFavorites = allModels.filter(m => !m.isFavorite);
-    const combined = [...favorites, ...nonFavorites];
+    const combined = [AUTO_MODEL, ...favorites, ...nonFavorites];
 
     if (activeModel && !combined.some(m => m.id === activeModel.id)) {
       combined.unshift(activeModel);
@@ -813,7 +874,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       name: 'New Session',
       description: 'Create a brand new chat session',
       icon: <Plus size={14} className="text-green-400" />,
-      action: () => createConversation(),
+      action: () => setActiveConversation(null),
     },
     {
       id: 'compare',
@@ -1110,7 +1171,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const renderInputArea = (isCentered: boolean) => {
     return (
       <div 
-        className="chat-input-wrap relative flex flex-col p-2.5 rounded-2xl bg-dark-900/90 border border-dark-700/50 shadow-2xl backdrop-blur-xl transition-all duration-200 focus-within:border-slime-500/40 focus-within:shadow-slime-500/10"
+        className="chat-input-wrap relative flex flex-col p-2.5 rounded-2xl bg-black border border-slime-500/40 hover:border-slime-500/60 shadow-2xl backdrop-blur-xl transition-all duration-200 focus-within:border-slime-400 focus-within:shadow-[0_0_25px_rgba(34,197,94,0.22)]"
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -1135,27 +1196,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           
           for (let i = 0; i < files.length; i++) {
             const f = files[i];
-            if (f.type.startsWith('image/')) {
-              const base64 = await fileToBase64(f);
-              const dataUrl = `data:${f.type};base64,${base64}`;
-              newAtts.push({
-                id: `img-${Date.now()}-${i}`,
-                type: 'image',
-                name: f.name,
-                mimeType: f.type,
-                size: f.size,
-                url: dataUrl,
-              });
-            } else {
-              newAtts.push({
-                id: `file-${Date.now()}-${i}`,
-                type: 'file',
-                name: f.name,
-                mimeType: f.type,
-                size: f.size,
-                url: URL.createObjectURL(f),
-              });
-            }
+            // Data URL for every type: object URLs die on reload, so
+            // they can never survive a page refresh.
+            const base64 = await fileToBase64(f);
+            const dataUrl = `data:${f.type};base64,${base64}`;
+            newAtts.push({
+              id: `img-${Date.now()}-${i}`,
+              type: f.type.startsWith('image/') ? 'image' : 'file',
+              name: f.name,
+              mimeType: f.type,
+              size: f.size,
+              url: dataUrl,
+            });
           }
           
           setAttachments([...attachments, ...newAtts]);
@@ -1222,7 +1274,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             <div className="relative">
               <button
                 onClick={() => setShowModePopover(!showModePopover)}
-                className="flex items-center gap-1.5 px-2.5 py-1 bg-dark-800/80 hover:bg-dark-700/80 border border-dark-700/50 hover:border-slime-500/30 rounded-full text-xs text-dark-200 transition-colors cursor-pointer font-medium select-none"
+                className="flex items-center gap-1.5 px-2.5 py-1 bg-black hover:bg-dark-950 border border-slime-500/30 hover:border-slime-500/50 rounded-full text-xs text-dark-200 transition-colors cursor-pointer font-medium select-none"
               >
                 {currentMode === 'auto' && <Sparkles size={12} className="text-slime-400" />}
                 {currentMode === 'plan' && <GitBranch size={12} className="text-cyan-400" />}
@@ -1234,7 +1286,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               {showModePopover && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setShowModePopover(false)} />
-                  <div className="absolute top-full left-0 mt-1 bg-dark-900/95 backdrop-blur-xl border border-dark-700/50 rounded-xl shadow-2xl py-1.5 z-50 w-56 animate-fade-in">
+                  <div className="absolute top-full left-0 mt-1 bg-black backdrop-blur-xl border border-slime-500/35 rounded-xl shadow-2xl py-1.5 z-50 w-56 animate-fade-in">
                     <div className="px-3 py-1 text-[10px] font-bold text-dark-500 uppercase tracking-wider border-b border-dark-800/50 mb-1">
                       Select Execution Mode
                     </div>
@@ -1358,7 +1410,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             <div className="relative">
               <button
                 onClick={() => setShowFrequentModelMenu(!showFrequentModelMenu)}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-dark-800/60 hover:bg-dark-700/80 border border-dark-700/40 text-xs font-medium text-dark-200 hover:text-white transition-colors cursor-pointer"
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black hover:bg-dark-950 border border-slime-500/30 hover:border-slime-500/50 text-xs font-medium text-dark-200 hover:text-white transition-colors cursor-pointer"
               >
                 <span className={providerColors[activeModel?.provider || ''] || 'text-slime-400'}>
                   {providerIcons[activeModel?.provider || ''] || <Bot size={14} />}
@@ -1371,7 +1423,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               {showFrequentModelMenu && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setShowFrequentModelMenu(false)} />
-                  <div className="absolute bottom-full left-0 mb-1.5 bg-dark-900/95 backdrop-blur-xl border border-dark-700/60 rounded-2xl shadow-2xl p-1.5 z-50 min-w-56 animate-fade-in">
+                  <div className="absolute bottom-full left-0 mb-1.5 bg-black backdrop-blur-xl border border-slime-500/35 rounded-2xl shadow-2xl p-1.5 z-50 min-w-56 animate-fade-in">
                     <div className="px-3 py-1.5 text-[10px] font-bold text-dark-500 uppercase tracking-wider border-b border-dark-800/60 mb-1">
                       Frequent Models
                     </div>
@@ -1569,14 +1621,22 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           onChange={async (e) => {
             const files = e.target.files;
             if (!files) return;
-            const newAtts: Attachment[] = Array.from(files).map((f, i) => ({
-              id: `file-${Date.now()}-${i}`,
-              type: 'file',
-              name: f.name,
-              mimeType: f.type,
-              size: f.size,
-              url: URL.createObjectURL(f),
-            }));
+            const newAtts: Attachment[] = [];
+            for (let i = 0; i < files.length; i++) {
+              const f = files[i];
+              // Data URL for every type: object URLs die on reload, so
+              // they can never survive a page refresh.
+              const base64 = await fileToBase64(f);
+              const dataUrl = `data:${f.type};base64,${base64}`;
+              newAtts.push({
+                id: `file-${Date.now()}-${i}`,
+                type: 'file',
+                name: f.name,
+                mimeType: f.type,
+                size: f.size,
+                url: dataUrl,
+              });
+            }
             setAttachments([...attachments, ...newAtts]);
             e.target.value = '';
           }}
@@ -1689,6 +1749,59 @@ return (
           )}
         </div>
 
+        {/* RAG knowledge base attach */}
+        <div className="relative">
+          <button
+            onClick={() => setShowRagPicker(!showRagPicker)}
+            className={`flex items-center gap-1.5 px-2.5 py-1 bg-dark-900/30 border rounded-lg transition-all duration-200 cursor-pointer ${
+              attachedKb
+                ? 'text-slime-400 border-slime-500/30'
+                : 'text-dark-400 hover:text-dark-100 hover:border-slime-500/20 border-dark-700/30'
+            }`}
+            title="Attach a knowledge base to this conversation"
+          >
+            <Database size={14} />
+            {attachedKb && (
+              <span className="text-[10px] font-mono font-semibold max-w-24 truncate">{attachedKb.name}</span>
+            )}
+          </button>
+          {showRagPicker && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setShowRagPicker(false)} />
+              <div className="absolute top-full right-0 mt-1 z-50 min-w-52 bg-dark-800/95 backdrop-blur-xl border border-dark-700/30 rounded-lg shadow-xl p-1.5">
+                <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-dark-500">
+                  Attach knowledge base
+                </div>
+                <button
+                  onClick={() => attachKnowledgeBase(undefined)}
+                  className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded transition-colors cursor-pointer ${
+                    !attachedKb ? 'text-slime-400 bg-slime-400/10' : 'text-dark-300 hover:bg-dark-700/40'
+                  }`}
+                >
+                  None
+                </button>
+                {knowledgeBases.map(kb => (
+                  <button
+                    key={kb.id}
+                    onClick={() => attachKnowledgeBase(kb.id)}
+                    className={`w-full flex items-center gap-2 px-2 py-1.5 text-xs rounded transition-colors cursor-pointer ${
+                      attachedKb?.id === kb.id ? 'text-slime-400 bg-slime-400/10' : 'text-dark-300 hover:bg-dark-700/40'
+                    }`}
+                  >
+                    <Database size={12} className="shrink-0" />
+                    <span className="truncate">{kb.name}</span>
+                  </button>
+                ))}
+                {knowledgeBases.length === 0 && (
+                  <p className="px-2 py-1.5 text-[10px] text-dark-500">
+                    No knowledge bases yet — import documents in the RAG panel.
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
         {/* System Prompt Preview */}
         <div className="relative">
           <button
@@ -1715,6 +1828,9 @@ return (
             </>
           )}
         </div>
+
+        {/* Reminders bell */}
+        <ReminderBell />
 
         {/* Unified Chat Controls */}
         {activeConversation && activeConversation.messages.length > 0 && (
@@ -1751,37 +1867,72 @@ return (
             </div>
 
             {/* Quick Prompts */}
-            {settings.quickPrompts.length > 0 && (
-              <div className="relative">
-                <button
-                  onClick={() => setShowQuickPrompts(!showQuickPrompts)}
-                  className={`p-1.5 rounded transition-colors ${showQuickPrompts ? 'text-slime-400 bg-slime-400/10' : 'text-dark-500 hover:text-dark-200 hover:bg-dark-700/40'}`}
-                  title="Quick prompts"
-                >
-                  <Library size={14} />
-                </button>
-                {showQuickPrompts && (
-                  <div className="absolute top-full right-0 mt-1 z-50 bg-dark-800/95 backdrop-blur-xl border border-dark-700/30 rounded-lg shadow-xl min-w-48">
-                    <div className="p-2">
-                      <div className="text-xs text-dark-500 px-2 py-1 border-b border-dark-700/30 mb-1">Quick Prompts</div>
+            <div className="relative">
+              <button
+                onClick={() => setShowQuickPrompts(!showQuickPrompts)}
+                className={`p-1.5 rounded transition-colors ${showQuickPrompts ? 'text-slime-400 bg-slime-400/10' : 'text-dark-500 hover:text-dark-200 hover:bg-dark-700/40'}`}
+                title="Quick prompts"
+              >
+                <Library size={14} />
+              </button>
+              {showQuickPrompts && (
+                <div className="absolute top-full right-0 mt-1 z-50 bg-dark-800/95 backdrop-blur-xl border border-dark-700/30 rounded-lg shadow-xl w-64">
+                  <div className="p-2">
+                    <div className="text-xs text-dark-500 px-2 py-1 border-b border-dark-700/30 mb-1.5">Quick Prompts</div>
+
+                    {/* Save the current input as a reusable prompt */}
+                    <div className="flex gap-1.5 px-1 mb-1.5">
+                      <input
+                        type="text"
+                        value={promptName}
+                        onChange={(e) => setPromptName(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && saveQuickPrompt()}
+                        placeholder={input.trim() ? derivePromptName(input) : 'Type a message to save…'}
+                        className="flex-1 min-w-0 bg-dark-900 border border-dark-700/50 rounded-lg px-2 py-1 text-xs text-dark-100 placeholder-dark-600 focus:outline-none focus:border-slime-500/40"
+                      />
+                      <button
+                        onClick={saveQuickPrompt}
+                        disabled={!input.trim()}
+                        className="px-2 py-1 text-[10px] font-bold uppercase tracking-wide rounded-lg bg-slime-400/10 text-slime-400 hover:bg-slime-400/20 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                        title="Save current input as a quick prompt"
+                      >
+                        Save
+                      </button>
+                    </div>
+
+                    <div className="max-h-56 overflow-y-auto flex flex-col gap-0.5">
                       {settings.quickPrompts.map(prompt => (
-                        <button
-                          key={prompt.id}
-                          onClick={() => {
-                            setInput(prompt.content);
-                            setShowQuickPrompts(false);
-                            textareaRef.current?.focus();
-                          }}
-                          className="w-full text-left px-2 py-1.5 text-xs text-dark-300 hover:bg-dark-700/40 rounded transition-colors"
-                        >
-                          {prompt.name}
-                        </button>
+                        <div key={prompt.id} className="group flex items-center gap-1">
+                          <button
+                            onClick={() => {
+                              setInput(prompt.content);
+                              setShowQuickPrompts(false);
+                              textareaRef.current?.focus();
+                            }}
+                            className="flex-1 min-w-0 text-left px-2 py-1.5 text-xs text-dark-300 hover:bg-dark-700/40 rounded transition-colors truncate"
+                            title={prompt.content}
+                          >
+                            {prompt.name}
+                          </button>
+                          <button
+                            onClick={() => removeQuickPrompt(prompt.id)}
+                            className="p-1 text-dark-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                            title="Delete prompt"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
                       ))}
+                      {settings.quickPrompts.length === 0 && (
+                        <p className="text-xs text-dark-500 text-center py-2">
+                          No saved prompts. Type a message, then save it here.
+                        </p>
+                      )}
                     </div>
                   </div>
-                )}
-              </div>
-            )}
+                </div>
+              )}
+            </div>
 
             {/* Timestamp toggle */}
             <button
@@ -1986,7 +2137,7 @@ return (
                           onClick={() => {
                             setActiveModel(model);
                           }}
-                          className="flex items-center gap-3 p-3 bg-dark-800/30 hover:bg-dark-700/40 border border-dark-700/30 hover:border-slime-500/25 rounded-xl text-left transition-all glass-hover"
+                          className="flex items-center gap-3 p-3 bg-black hover:bg-dark-950 border border-slime-500/25 hover:border-slime-500/50 rounded-xl text-left transition-all shadow-md shadow-black"
                         >
                           <span className={providerColors[model.provider]}>
                             {providerIcons[model.provider]}
@@ -2311,7 +2462,12 @@ return (
                                        </div>
                                      ) : (
                                        <>
-                                         {message.isStreaming && !message.content ? (
+                                         {/* Render Thinking Block inline if present */}
+                                         {!isUser && message.assistantSidebar?.thinking && (
+                                           <ThinkingSidebar content={message.assistantSidebar.thinking} />
+                                         )}
+
+                                         {message.isStreaming && !message.content && !message.assistantSidebar?.thinking ? (
                                            <div className="py-4">
                                              <AITextLoading
                                                activeBlock={message.assistantSidebar?.activeBlock}
@@ -2345,7 +2501,30 @@ return (
                                                )}
                                              </button>
                                              
-                                             {/* Regenerate Button */}
+                                              {/* Listen Button (TTS) */}
+                                              <button
+                                                onClick={() => toggleSpeak(message.id, message.content)}
+                                                className={`flex items-center gap-1 transition-colors btn-press animate-msg-appear ${
+                                                  speakingMessageId === message.id
+                                                    ? 'text-slime-400'
+                                                    : 'hover:text-dark-200'
+                                                }`}
+                                                title={speakingMessageId === message.id ? 'Stop reading' : 'Read aloud'}
+                                              >
+                                                {speakingMessageId === message.id ? (
+                                                  <>
+                                                    <Square size={12} />
+                                                    <span>Stop</span>
+                                                  </>
+                                                ) : (
+                                                  <>
+                                                    <Volume2 size={12} />
+                                                    <span>Listen</span>
+                                                  </>
+                                                )}
+                                              </button>
+
+                                              {/* Regenerate Button */}
                                              <button
                                                onClick={() => regenerateResponse(message.id)}
                                                disabled={isLoading}
@@ -2356,19 +2535,89 @@ return (
                                                <span>Regenerate</span>
                                              </button>
 
-                                             {/* Branch Button */}
-                                             <button
-                                               onClick={() => branchConversation(message.id)}
-                                               className="flex items-center gap-1 hover:text-dark-200 transition-colors btn-press animate-msg-appear"
-                                               title="Continue from here as new chat"
-                                             >
-                                               <GitBranch size={12} />
-                                               <span>Branch</span>
-                                             </button>
-                                           </div>
-                                         )}
-                                       </>
-                                     )}
+                                              {/* Branch Button */}
+                                              <button
+                                                onClick={() => branchConversation(message.id)}
+                                                className="flex items-center gap-1 hover:text-dark-200 transition-colors btn-press animate-msg-appear"
+                                                title="Continue from here as new chat"
+                                              >
+                                                <GitBranch size={12} />
+                                                <span>Branch</span>
+                                              </button>
+
+                                              {/* Compare Button */}
+                                              <button
+                                                onClick={() =>
+                                                  setCompareMenuMessageId(
+                                                    compareMenuMessageId === message.id ? null : message.id,
+                                                  )
+                                                }
+                                                className={`flex items-center gap-1 transition-colors btn-press animate-msg-appear ${
+                                                  compareMenuMessageId === message.id
+                                                    ? 'text-purple-400'
+                                                    : 'hover:text-dark-200'
+                                                }`}
+                                                title="Answer this question with another model"
+                                              >
+                                                <GitCompare size={12} />
+                                                <span>Compare</span>
+                                              </button>
+                                            </div>
+                                          )}
+
+                                          {/* Compare model picker (per-message) */}
+                                          {compareMenuMessageId === message.id && (
+                                            <div className="mt-2 flex flex-wrap items-center gap-2 p-2.5 border border-dark-700/40 rounded-xl bg-dark-900/80 backdrop-blur-md animate-msg-appear">
+                                              <span className="text-[10px] font-bold uppercase tracking-wider text-dark-500 mr-1">
+                                                Compare with
+                                              </span>
+                                              {(() => {
+                                                const candidates = providers
+                                                  .flatMap((p) =>
+                                                    p.models.map((m) => ({
+                                                      id: m.id,
+                                                      name: m.name,
+                                                      provider: p.id,
+                                                    })),
+                                                  )
+                                                  .filter(
+                                                    (m) =>
+                                                      m.id !== message.model &&
+                                                      !message.compareResponses?.[m.id],
+                                                  )
+                                                  .filter(
+                                                    (m, i, arr) =>
+                                                      arr.findIndex((x) => x.id === m.id) === i,
+                                                  );
+                                                if (candidates.length === 0) {
+                                                  return (
+                                                    <span className="text-xs text-dark-500">
+                                                      No other models configured.
+                                                    </span>
+                                                  );
+                                                }
+                                                return candidates.map((cand) => (
+                                                  <button
+                                                    key={cand.id}
+                                                    onClick={() => {
+                                                      setCompareMenuMessageId(null);
+                                                      void compareMessageWithModel(
+                                                        message.id,
+                                                        cand.id,
+                                                      );
+                                                    }}
+                                                    className="flex items-center gap-1.5 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-lg bg-dark-800 hover:bg-dark-750 text-dark-300 hover:text-dark-100 border border-dark-700/40 hover:border-purple-500/40 transition-colors cursor-pointer"
+                                                    title={`Answer with ${cand.name || cand.id}`}
+                                                  >
+                                                    <Cpu size={10} className="text-purple-400" />
+                                                    {cand.name || cand.id}
+                                                  </button>
+                                                ));
+                                              })()}
+                                            </div>
+                                          )}
+                                        </>
+                                      )}
                                    </div>
                                  )}
                                </div>
@@ -2401,6 +2650,22 @@ return (
                   attachments={attachments}
                   onAttachmentsChange={setAttachments}
                 />
+              </div>
+            )}
+
+            {pendingMessageCount > 0 && (
+              <div className="mb-2 flex items-center justify-between gap-3 px-3 py-2 rounded-xl border border-amber-500/30 bg-amber-950/20 text-xs text-amber-300 animate-fade-in-down">
+                <span className="flex items-center gap-2">
+                  <CloudOff size={14} />
+                  {pendingMessageCount} message{pendingMessageCount > 1 ? 's' : ''} queued — will send when you reconnect
+                </span>
+                <button
+                  onClick={() => void flushPendingMessages()}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 font-medium transition-colors"
+                  title="Send queued messages now"
+                >
+                  Send now
+                </button>
               </div>
             )}
             
@@ -2472,7 +2737,7 @@ return (
             <div className="max-h-80 overflow-y-auto space-y-2 pr-1 sidebar-scroll">
               <button
                 onClick={() => {
-                  createConversation();
+                  setActiveConversation(null);
                   setShowSessionsDrawer(false);
                 }}
                 className="w-full flex items-center gap-2 p-3 bg-slime-500/10 border border-slime-500/20 text-slime-400 hover:bg-slime-500/20 rounded-xl font-semibold text-xs transition-all mb-3 cursor-pointer"
@@ -2593,6 +2858,28 @@ return (
               <button onClick={() => setShowModelPopover(false)} className="text-dark-500 hover:text-white p-1 rounded-lg cursor-pointer">✕</button>
             </div>
             <div className="max-h-96 overflow-y-auto space-y-4 pr-1 sidebar-scroll">
+              <button
+                onClick={() => {
+                  setActiveModel(AUTO_MODEL);
+                  setShowModelPopover(false);
+                }}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl border text-xs font-medium transition-all text-left cursor-pointer ${
+                  activeModel?.id === 'auto'
+                    ? 'bg-slime-500/10 border-slime-500/30 text-slime-300 font-semibold shadow-sm'
+                    : 'bg-dark-950/40 border-dark-800/80 hover:bg-dark-800/60 hover:border-dark-700 text-dark-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 truncate">
+                  <span className="text-slime-400">
+                    <Zap size={14} />
+                  </span>
+                  <span className="truncate">Auto (smart routing)</span>
+                  <span className="text-dark-500 text-[10px]">per-message best pick</span>
+                </div>
+                {activeModel?.id === 'auto' && (
+                  <Check size={14} className="text-slime-400 shrink-0" />
+                )}
+              </button>
               {providers.map((provider) => {
                 if (!provider.models || provider.models.length === 0) return null;
                 return (

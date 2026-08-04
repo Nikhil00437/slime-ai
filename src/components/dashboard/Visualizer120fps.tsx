@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { TimeSeriesPoint } from '../../lib/analyticsStore';
 
 // Colors for visualizer graphs
@@ -173,34 +173,8 @@ export const VelocityGauge: React.FC<VelocityGaugeProps> = ({
   label = 'Speed / Throughput',
   unit = 'tok/s',
 }) => {
-  const [animatedValue, setAnimatedValue] = useState(0);
-  const requestRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    let start: number | null = null;
-    const initialVal = animatedValue;
-    const targetVal = Math.min(value, maxValue);
-    const duration = 600; // ms
-
-    const animate = (timestamp: number) => {
-      if (!start) start = timestamp;
-      const progress = Math.min((timestamp - start) / duration, 1);
-      // Easing: easeOutExpo
-      const eased = progress === 1 ? 1 : 1 - Math.pow(2, -10 * progress);
-      setAnimatedValue(initialVal + (targetVal - initialVal) * eased);
-
-      if (progress < 1) {
-        requestRef.current = requestAnimationFrame(animate);
-      }
-    };
-
-    requestRef.current = requestAnimationFrame(animate);
-    return () => {
-      if (requestRef.current) cancelAnimationFrame(requestRef.current);
-    };
-  }, [value, maxValue]);
-
-  const percentage = Math.min(100, Math.max(0, (animatedValue / maxValue) * 100));
+  const clamped = Math.min(value, maxValue);
+  const percentage = Math.min(100, Math.max(0, (clamped / maxValue) * 100));
   const strokeDashoffset = 251.2 - (251.2 * percentage) / 100;
 
   return (
@@ -225,7 +199,6 @@ export const VelocityGauge: React.FC<VelocityGaugeProps> = ({
             strokeDasharray="251.2"
             strokeDashoffset={strokeDashoffset}
             strokeLinecap="round"
-            style={{ willChange: 'stroke-dashoffset', transition: 'stroke-dashoffset 16ms linear' }}
           />
           <defs>
             <linearGradient id="gauge-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -237,7 +210,7 @@ export const VelocityGauge: React.FC<VelocityGaugeProps> = ({
         </svg>
         <div className="absolute flex flex-col items-center justify-center text-center">
           <span className="text-2xl font-black text-white tracking-tight">
-            {animatedValue.toFixed(1)}
+            {clamped.toFixed(1)}
           </span>
           <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
             {unit}

@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
-import { AppSettings, DEFAULT_SETTINGS } from '../types';
+import { AppSettings, DEFAULT_SETTINGS, QuickPrompt } from '../types';
+import { createQuickPrompt } from '../api/prompts/promptLibrary';
 
 /** localStorage key used to persist AppSettings across sessions */
 const STORAGE_KEY = 'slime_ai_settings';
@@ -26,12 +27,6 @@ function saveSettings(settings: AppSettings): void {
   }
 }
 
-interface QuickPrompt {
-  id: string;
-  name: string;
-  content: string;
-}
-
 export interface SettingsContextType {
   settings: AppSettings;
   setSettings: React.Dispatch<React.SetStateAction<AppSettings>>;
@@ -39,6 +34,7 @@ export interface SettingsContextType {
   setIsSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
   showSettings: boolean;
   setShowSettings: React.Dispatch<React.SetStateAction<boolean>>;
+  /** Reusable prompt templates, persisted inside AppSettings. */
   quickPrompts: QuickPrompt[];
   addQuickPrompt: (name: string, content: string) => void;
   removeQuickPrompt: (id: string) => void;
@@ -75,7 +71,6 @@ export function SettingsProvider({ children, initialSettings }: { children: Reac
   const [settings, setSettings] = useState<AppSettings>(initialSettings || loadSettings());
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [showSettings, setShowSettings] = useState(false);
-  const [quickPrompts, setQuickPrompts] = useState<QuickPrompt[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [pendingWebSearch, setPendingWebSearch] = useState<string | null>(null);
@@ -89,13 +84,23 @@ export function SettingsProvider({ children, initialSettings }: { children: Reac
     saveSettings(settings);
   }, [settings]);
 
+  // QuickPrompts live inside AppSettings so they persist with the
+  // rest of the settings. addQuickPrompt ignores empty input and
+  // returns void; the ChatPanel UI disables its save button instead.
   const addQuickPrompt = useCallback((name: string, content: string) => {
-    const id = `qp-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-    setQuickPrompts(prev => [...prev, { id, name, content }]);
+    const prompt = createQuickPrompt(name, content);
+    if (!prompt) return;
+    setSettings(prev => ({
+      ...prev,
+      quickPrompts: [...prev.quickPrompts, prompt],
+    }));
   }, []);
 
   const removeQuickPrompt = useCallback((id: string) => {
-    setQuickPrompts(prev => prev.filter(q => q.id !== id));
+    setSettings(prev => ({
+      ...prev,
+      quickPrompts: prev.quickPrompts.filter(q => q.id !== id),
+    }));
   }, []);
 
   const addToInputHistory = useCallback((content: string) => {
@@ -115,7 +120,7 @@ export function SettingsProvider({ children, initialSettings }: { children: Reac
       setIsSidebarOpen,
       showSettings,
       setShowSettings,
-      quickPrompts,
+      quickPrompts: settings.quickPrompts,
       addQuickPrompt,
       removeQuickPrompt,
       error,

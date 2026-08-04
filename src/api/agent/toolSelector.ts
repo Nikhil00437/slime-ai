@@ -57,6 +57,8 @@ export const BASE_TOOLS: readonly string[] = [
   'web_search', 'web_fetch', 'codesearch',
   // utility
   'calculate',
+  // sandboxed code execution (approved per-call)
+  'run_code',
   // shell (approved per-call)
   'bash',
   // Cognee knowledge graph

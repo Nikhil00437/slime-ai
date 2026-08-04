@@ -11,6 +11,7 @@ import {
   decideToolFlow,
   decideToolFlowBatch,
   getToolsRequiringApproval,
+  applyToolRules,
   type ToolFlowDecision,
 } from './toolFlow';
 import type { ToolSettings } from '../../types';
@@ -80,5 +81,81 @@ describe('getToolsRequiringApproval', () => {
       foo: { enabled: true, requiresVault: false, description: '', category: 'utility' },
     });
     expect(tools).toEqual([]);
+  });
+});
+
+describe('decideToolFlow with per-tool rules', () => {
+  it('rule "allow" executes even when requiresApproval is true', () => {
+    const decision = decideToolFlow('bash', {
+      bash: { enabled: true, requiresVault: false, description: '', category: 'utility', requiresApproval: true, rule: 'allow' },
+    });
+    expect(decision).toEqual({ kind: 'execute' });
+  });
+
+  it('rule "ask" prompts even when requiresApproval is false', () => {
+    const decision = decideToolFlow('write_file', {
+      write_file: { enabled: true, requiresVault: true, description: 'Write files', category: 'filesystem', rule: 'ask' },
+    });
+    expect(decision.kind).toBe('needs-approval');
+  });
+
+  it('rule "deny" blocks a tool that would otherwise run', () => {
+    const decision = decideToolFlow('web_search', {
+      web_search: { enabled: true, requiresVault: false, description: 'Web search', category: 'web', rule: 'deny' },
+    });
+    expect(decision).toEqual({ kind: 'denied', toolName: 'web_search', reason: expect.stringContaining('web_search') });
+  });
+
+  it('an unknown rule value falls back to the requiresApproval flag', () => {
+    const decision = decideToolFlow('bash', {
+      bash: { enabled: true, requiresVault: false, description: '', category: 'utility', requiresApproval: true, rule: 'maybe' as never },
+    });
+    expect(decision.kind).toBe('needs-approval');
+  });
+});
+
+describe('decideToolFlowBatch with per-tool rules', () => {
+  it('returns "denied" when any tool in the batch is blocked by rule', () => {
+    const decision = decideToolFlowBatch(['write_file', 'web_search'], {
+      write_file: { enabled: true, requiresVault: true, description: 'Write files', category: 'filesystem' },
+      web_search: { enabled: true, requiresVault: false, description: 'Web search', category: 'web', rule: 'deny' },
+    });
+    expect(decision.kind).toBe('denied');
+  });
+
+  it('deny dominates needs-approval in a mixed batch', () => {
+    const decision = decideToolFlowBatch(['bash', 'web_search'], {
+      bash: { enabled: true, requiresVault: false, description: '', category: 'utility', requiresApproval: true },
+      web_search: { enabled: true, requiresVault: false, description: 'Web search', category: 'web', rule: 'deny' },
+    });
+    expect(decision.kind).toBe('denied');
+  });
+});
+
+describe('getToolsRequiringApproval with per-tool rules', () => {
+  it('includes tools whose rule is "ask" or "deny"', () => {
+    const tools = getToolsRequiringApproval({
+      bash: { enabled: true, requiresVault: false, description: '', category: 'utility', rule: 'ask' },
+      web_search: { enabled: true, requiresVault: false, description: 'Web search', category: 'web', rule: 'deny' },
+      write_file: { enabled: true, requiresVault: true, description: 'Write files', category: 'filesystem' },
+    });
+    expect(tools).toEqual(['bash', 'web_search']);
+  });
+});
+
+describe('applyToolRules', () => {
+  it('merges rule overrides into a settings map', () => {
+    const merged = applyToolRules(
+      { bash: { enabled: true, requiresVault: false, description: '', category: 'utility' } },
+      { bash: 'deny' },
+    );
+    expect(merged.bash?.rule).toBe('deny');
+  });
+
+  it('leaves tools without a rule untouched', () => {
+    const base = { bash: { enabled: true, requiresVault: false, description: '', category: 'utility' as const, requiresApproval: true } };
+    const merged = applyToolRules(base, {});
+    expect(merged.bash).toEqual(base.bash);
+    expect(merged.bash?.rule).toBeUndefined();
   });
 });

@@ -54,6 +54,8 @@ export const ToolLevelCard: React.FC<ToolLevelCardProps> = ({
           background: meta.badge,
           borderRadius: 8,
           border: `1px solid ${meta.border}`,
+          height: 'fit-content',
+          alignSelf: 'start',
         }}
       >
         <RankIcon rank={level.rank} size={16} />

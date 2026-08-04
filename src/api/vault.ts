@@ -1,4 +1,4 @@
-import { Conversation, ChatMessage, ProviderType, SidebarBlockType } from '../types';
+import { Conversation, ChatMessage, ProviderType } from '../types';
 import {
   getBrowserInfo,
   getBrowserCapabilities,
@@ -13,21 +13,15 @@ import {
   StorageInfo
 } from './vaultFallback';
 import { isFileSystemDirectoryHandle } from '../utils/fileSystem';
+import {
+  conversationToMarkdown,
+  markdownToConversation,
+  conversationFileName,
+  externalizeAttachments,
+  inlineAttachments,
+} from './conversation/serializer';
 
-// Frontmatter parsing interfaces
-interface ChatFrontmatter {
-  id?: string;
-  title?: string;
-  model?: string;
-  models?: string[];
-  provider?: ProviderType;
-  createdAt?: number;
-  updatedAt?: number;
-  memoryEnabled?: boolean;
-  agentSteps?: unknown[];
-  sidebarData?: unknown;
-}
-
+const TRASH_FOLDER = '.trash';
 const CHATS_FOLDER = 'chats';
 const MEMORY_FOLDER = 'memory';
 const WEBSCRAPER_FOLDER = 'webscrape';
@@ -190,9 +184,12 @@ async function saveHandle(handle: FileSystemDirectoryHandle): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = database.transaction(HANDLE_STORE, 'readwrite');
     const store = tx.objectStore(HANDLE_STORE);
-    const request = store.put(handle, 'default');
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve();
+    // Register under the vault name (multi-vault registry) and keep the
+    // legacy `default` key so restoreVaultHandle() still finds it.
+    store.put(handle, handle.name);
+    store.put(handle, 'default');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
   });
 }
 
@@ -205,6 +202,91 @@ async function loadHandle(): Promise<FileSystemDirectoryHandle | null> {
     request.onerror = () => reject(request.error);
     request.onsuccess = () => resolve(request.result || null);
   });
+}
+
+/**
+ * All handles stored in the registry, zipped with their keys.
+ * The legacy `default` entry is dropped when a named entry for the
+ * same vault exists (it is the same handle, just a second key).
+ */
+async function listStoreEntries(): Promise<{ key: string; handle: FileSystemDirectoryHandle }[]> {
+  const database = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(HANDLE_STORE, 'readonly');
+    const store = tx.objectStore(HANDLE_STORE);
+    const keysRequest = store.getAllKeys();
+    const valuesRequest = store.getAll();
+    tx.onerror = () => reject(tx.error);
+    tx.oncomplete = () => {
+      const keys = keysRequest.result as string[];
+      const values = valuesRequest.result as FileSystemDirectoryHandle[];
+      const entries = keys.map((key, i) => ({ key, handle: values[i] }));
+      const named = new Set(entries.map((e) => e.handle.name));
+      resolve(entries.filter((e) => e.key !== 'default' || !named.has(e.handle.name)));
+    };
+  });
+}
+
+export interface VaultRegistryEntry {
+  /** IndexedDB key under which the handle is stored (`default` or a vault name). */
+  key: string;
+  /** Human-readable vault folder name. */
+  name: string;
+}
+
+/**
+ * Reduce the raw registry entries to an ordered list of unique vault
+ * names, resolving the legacy `default` key to its handle name. Pure
+ * so it can be unit-tested without IndexedDB.
+ */
+export function vaultRegistryNames(entries: VaultRegistryEntry[]): string[] {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (!seen.has(entry.name)) {
+      seen.add(entry.name);
+      names.push(entry.name);
+    }
+  }
+  return names;
+}
+
+/** List every registered vault's folder name. Empty when FSA is unavailable. */
+export async function listVaults(): Promise<string[]> {
+  if (!hasFileSystemAccess()) return [];
+  try {
+    const entries = await listStoreEntries();
+    return vaultRegistryNames(entries.map((e) => ({ key: e.key, name: e.handle.name })));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Make the given registered vault the active one. Persists it under
+ * the `default` key so the next session auto-restores it. Returns
+ * false when the vault is not registered or permission is denied.
+ */
+export async function switchVault(name: string): Promise<boolean> {
+  if (!hasFileSystemAccess()) return false;
+  try {
+    const entries = await listStoreEntries();
+    const entry = entries.find((e) => e.key === name || e.handle.name === name);
+    if (!entry) return false;
+
+    const handle = entry.handle;
+    const granted = (await queryPermissionOnHandle(handle)) || (await requestPermissionOnHandle(handle));
+    if (!granted) return false;
+
+    vaultHandle = handle;
+    currentVaultState.isConnected = true;
+    currentVaultState.folderName = handle.name;
+    currentVaultState.storageType = 'file-system-access';
+    await saveHandle(handle);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function selectVaultFolder(): Promise<string | null> {
@@ -293,11 +375,17 @@ export async function restoreVaultHandle(): Promise<FileSystemDirectoryHandle | 
 
     if (await queryPermissionOnHandle(handle)) {
       vaultHandle = handle;
+      currentVaultState.isConnected = true;
+      currentVaultState.folderName = handle.name;
+      currentVaultState.storageType = 'file-system-access';
       return handle;
     }
 
     if (await requestPermissionOnHandle(handle)) {
       vaultHandle = handle;
+      currentVaultState.isConnected = true;
+      currentVaultState.folderName = handle.name;
+      currentVaultState.storageType = 'file-system-access';
       return handle;
     }
 
@@ -337,285 +425,103 @@ async function getOrCreateFolder(
   return parentHandle.getDirectoryHandle(folderName, { create: true });
 }
 
-function formatTimestamp(timestamp: number): string {
-  return new Date(timestamp).toLocaleString();
+// ─── Attachment blob I/O ──────────────────────────────────────────────────
+// Data-URL attachments are stored as raw files under `attachments/{convId}/`
+// so chat markdown stays small. FSA mode writes real files; fallback mode
+// writes IndexedDB entries (same relative path).
+
+function dataUrlToBytes(dataUrl: string): Uint8Array {
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
 
-function formatDate(timestamp: number): string {
-  return new Date(timestamp).toISOString().split('T')[0];
+function bytesToDataUrl(buffer: ArrayBuffer, mimeType: string): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:${mimeType};base64,${btoa(binary)}`;
 }
 
-function conversationToMarkdown(conv: Conversation): string {
-  // Extract all unique model IDs from messages (only for assistant messages)
-  const modelIds = [...new Set(
-    conv.messages
-      .filter(m => m.role === 'assistant' && m.model)
-      .map(m => m.model)
-  )];
-  
-  const frontmatterLines = [
-    `id: "${conv.id}"`,
-    `title: "${conv.title}"`,
-    `model: "${conv.modelId}"`,
-  ];
-  
-  if (modelIds.length > 0) {
-    frontmatterLines.push(`models: ${JSON.stringify(modelIds)}`);
+async function writeBlobToVault(
+  handle: FileSystemDirectoryHandle,
+  path: string,
+  dataUrl: string
+): Promise<void> {
+  const segments = path.split('/');
+  let dir = handle;
+  for (let i = 0; i < segments.length - 1; i++) {
+    dir = await getOrCreateFolder(dir, segments[i]);
   }
-  
-  frontmatterLines.push(
-    `provider: "${conv.provider}"`,
-    `createdAt: ${conv.createdAt}`,
-    `updatedAt: ${conv.updatedAt}`
-  );
-  
-  if (conv.memoryEnabled !== undefined) {
-    frontmatterLines.push(`memoryEnabled: ${conv.memoryEnabled}`);
-  }
-  
-  if (conv.agentSteps && conv.agentSteps.length > 0) {
-    frontmatterLines.push(`agentSteps: ${JSON.stringify(conv.agentSteps)}`);
-  }
-  
-  // Add sidebar data if present
-  if (conv.sidebarData) {
-    frontmatterLines.push(`sidebarData: ${JSON.stringify(conv.sidebarData)}`);
-  }
-  
-  const lines: string[] = [
-    '---',
-    ...frontmatterLines,
-    '---',
-    '',
-  ];
-
-  for (const msg of conv.messages) {
-    const role = msg.role === 'user' 
-      ? 'User' 
-      : msg.role === 'tool' 
-        ? 'Tool' 
-        : msg.model 
-          ? `Assistant: ${msg.model}` 
-          : 'Assistant';
-    const time = formatTimestamp(msg.timestamp);
-    lines.push(`## ${role} (${time})`);
-    lines.push('');
-    
-    if (msg.attachments && msg.attachments.length > 0) {
-      for (const att of msg.attachments) {
-        if (att.type === 'image') {
-          lines.push(`![${att.name}](${att.url})`);
-        } else {
-          lines.push(`[File: ${att.name}]`);
-        }
-      }
-      lines.push('');
-    }
-
-    // Save toolCalls if present
-    if (msg.toolCalls && msg.toolCalls.length > 0) {
-      lines.push(`[toolCalls: ${JSON.stringify(msg.toolCalls)}]`);
-      lines.push('');
-    }
-
-    // Save assistantSidebar if present
-    if (msg.assistantSidebar) {
-      lines.push(`[sidebar: ${msg.assistantSidebar.activeBlock}]`);
-      if (msg.assistantSidebar.thinking) {
-        lines.push(`[thinking: ${JSON.stringify(msg.assistantSidebar.thinking)}]`);
-      }
-      if (msg.assistantSidebar.processing) {
-        lines.push(`[processing: ${JSON.stringify(msg.assistantSidebar.processing)}]`);
-      }
-      if (msg.assistantSidebar.coding) {
-        lines.push(`[coding: ${JSON.stringify(msg.assistantSidebar.coding)}]`);
-      }
-      lines.push('');
-    }
-
-    // Save compareResponses if present
-    if (msg.compareResponses) {
-      lines.push(`[compareResponses: ${JSON.stringify(msg.compareResponses)}]`);
-      lines.push('');
-    }
-
-    lines.push(msg.content);
-    lines.push('');
-  }
-
-  return lines.join('\n');
+  const fileHandle = await dir.getFileHandle(segments[segments.length - 1], { create: true });
+  const writable = await fileHandle.createWritable();
+  await writable.write(dataUrlToBytes(dataUrl).buffer as ArrayBuffer);
+  await writable.close();
 }
 
-function markdownToConversation(
-  content: string,
-  fileName: string
-): Conversation | null {
+async function readBlobFromVault(
+  handle: FileSystemDirectoryHandle,
+  path: string
+): Promise<ArrayBuffer | null> {
+  const segments = path.split('/');
   try {
-    const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
-    if (!frontmatterMatch) return null;
-
-    const frontmatter: ChatFrontmatter = {};
-    const fmLines = frontmatterMatch[1].split('\n');
-    for (const line of fmLines) {
-      const colonIdx = line.indexOf(':');
-      if (colonIdx === -1) continue;
-      const key = line.slice(0, colonIdx).trim();
-      let value = line.slice(colonIdx + 1).trim();
-
-      if (value.startsWith('"') && value.endsWith('"')) {
-        value = value.slice(1, -1);
-      } else if (value.startsWith('[')) {
-        // Handle JSON array for models field
-        try {
-          (frontmatter as Record<string, unknown>)[key] = JSON.parse(value);
-          continue;
-        } catch {
-          // Not valid JSON, treat as string
-        }
-      } else if (!isNaN(Number(value))) {
-        (frontmatter as Record<string, unknown>)[key] = Number(value);
-        continue;
-      }
-
-      (frontmatter as Record<string, unknown>)[key] = value;
+    let dir = handle;
+    for (let i = 0; i < segments.length - 1; i++) {
+      dir = await getOrCreateFolder(dir, segments[i]);
     }
-
-    const body = content.slice(frontmatterMatch[0].length);
-    const messages: ChatMessage[] = [];
-
-    const sections = body.split(/^##\s+/m).filter(Boolean);
-    const modelArray = Array.isArray(frontmatter.models) ? frontmatter.models as string[] : [];
-    let modelIndex = 0;
-    
-    for (const section of sections) {
-      // Match User, Tool, Assistant: Model, or Assistant roles
-      const match = section.match(/^(User|Tool|Assistant:\s*(.+?)|Assistant)\s*\(([^)]+)\)\n([\s\S]*)$/);
-      if (match) {
-        const headerRole = match[1];
-        let role: 'user' | 'assistant' | 'tool';
-        let parsedModel = '';
-
-        if (headerRole.toLowerCase() === 'user') {
-          role = 'user';
-        } else if (headerRole.toLowerCase() === 'tool') {
-          role = 'tool';
-        } else {
-          role = 'assistant';
-          if (match[2]) {
-            parsedModel = match[2].trim();
-          }
-        }
-
-        // If assistant message and we have a models array, use the next model
-        // Otherwise use the default model
-        let messageModel = parsedModel || String(frontmatter.model || '');
-        if (role === 'assistant' && !parsedModel && modelArray.length > 0 && modelIndex < modelArray.length) {
-          messageModel = modelArray[modelIndex] || messageModel;
-          modelIndex = (modelIndex + 1) % modelArray.length; // Cycle through models
-        }
-
-        const sectionContent = match[4].trim();
-
-        // Extract sidebar data if present
-        let assistantSidebar: any;
-        const sidebarMatch = sectionContent.match(/\[sidebar:\s*(.+?)\]/s);
-        if (sidebarMatch) {
-          const blockType = sidebarMatch[1] as SidebarBlockType;
-          
-          // Extract specific sidebar content
-          const thinkingMatch = sectionContent.match(/\[thinking:\s*({[\s\S]*})\]/s);
-          const processingMatch = sectionContent.match(/\[processing:\s*({[\s\S]*})\]/s);
-          const codingMatch = sectionContent.match(/\[coding:\s*({[\s\S]*})\]/s);
-          
-          assistantSidebar = {
-            activeBlock: blockType,
-            ...(thinkingMatch && { thinking: JSON.parse(thinkingMatch[1]) }),
-            ...(processingMatch && { processing: JSON.parse(processingMatch[1]) }),
-            ...(codingMatch && { coding: JSON.parse(codingMatch[1]) }),
-          };
-        }
-
-        // Extract toolCalls if present (handles both objects and arrays)
-        let toolCalls: any[] | undefined;
-        const toolCallsMatch = sectionContent.match(/\[toolCalls:\s*(\{.*?\}|\[.*?\])/s);
-        if (toolCallsMatch) {
-          try {
-            const parsed = JSON.parse(toolCallsMatch[1]);
-            // Ensure it's an array
-            toolCalls = Array.isArray(parsed) ? parsed : [parsed];
-          } catch {
-            // Invalid JSON, ignore
-          }
-        }
-
-        // Extract toolCallId if present
-        let toolCallId: string | undefined;
-        const toolCallIdMatch = sectionContent.match(/\[toolCallId:\s*(.+?)\]/s);
-        if (toolCallIdMatch) {
-          toolCallId = toolCallIdMatch[1].trim();
-        }
-
-        // Extract compareResponses if present
-        let compareResponses: any;
-        const compareMatch = sectionContent.match(/\[compareResponses:\s*(\{[\s\S]*?\})\]/s);
-        if (compareMatch) {
-          try {
-            compareResponses = JSON.parse(compareMatch[1]);
-          } catch {
-            // ignore
-          }
-        }
-
-        // Remove the sidebar, toolCalls, compareResponses, and toolCallId markers from content
-        let cleanContent = sectionContent
-          .replace(/\[sidebar:\s*.+?\]/gs, '')
-          .replace(/\[thinking:\s*{[\s\S]*}\]/gs, '')
-          .replace(/\[processing:\s*{[\s\S]*}\]/gs, '')
-          .replace(/\[coding:\s*{[\s\S]*}\]/gs, '')
-          .replace(/\[toolCalls:\s*(\{.*?\}|\[.*?\])\]/gs, '')
-          .replace(/\[toolCallId:\s*.*?\]/gs, '')
-          .replace(/\[compareResponses:\s*\{[\s\S]*?\}\]/gs, '')
-          .trim();
-
-        messages.push({
-          id: `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          role,
-          content: cleanContent,
-          model: messageModel,
-          provider: frontmatter.provider || 'ollama',
-          timestamp: new Date(match[3]).getTime(),
-          toolCalls,
-          toolCallId,
-          assistantSidebar,
-          compareResponses,
-        });
-      }
-    }
-
-    return {
-      id: String(frontmatter.id || fileName.replace('.md', '')),
-      title: String(frontmatter.title || 'Untitled'),
-      messages,
-      createdAt: frontmatter.createdAt || Date.now(),
-      updatedAt: frontmatter.updatedAt || Date.now(),
-      modelId: String(frontmatter.model || ''),
-      provider: frontmatter.provider || 'ollama',
-      modelIds: frontmatter.models,
-      memoryEnabled: String(frontmatter.memoryEnabled) === 'true',
-      agentSteps: Array.isArray(frontmatter.agentSteps) ? frontmatter.agentSteps as Conversation['agentSteps'] : undefined,
-      sidebarData: frontmatter.sidebarData as Conversation['sidebarData'],
-    };
+    const fileHandle = await dir.getFileHandle(segments[segments.length - 1]);
+    const file = await fileHandle.getFile();
+    return (await file.arrayBuffer()) as ArrayBuffer;
   } catch {
     return null;
   }
 }
 
+// ─── Corruption recovery ───────────────────────────────────────────────────
+// A chat file that fails to parse is parked as `<name>.corrupt` instead of
+// being silently dropped, so no user data is ever lost to a partial write.
+
+async function parkCorruptFile(vault: IndexedDBVault, filePath: string, text: string): Promise<void> {
+  console.warn(`[Vault] Unparseable conversation, parking: ${filePath}`);
+  await vault.saveFile(`${filePath}.corrupt`, new TextEncoder().encode(text).buffer);
+  await vault.deleteFile(filePath);
+}
+
+async function parkCorruptFileFSA(
+  chatsFolder: FileSystemDirectoryHandle,
+  name: string,
+  text: string
+): Promise<void> {
+  console.warn(`[Vault] Unparseable conversation, parking: ${name}`);
+  try {
+    const corruptHandle = await chatsFolder.getFileHandle(`${name}.corrupt`, { create: true });
+    const writable = await corruptHandle.createWritable();
+    await writable.write(text);
+    await writable.close();
+    await chatsFolder.removeEntry(name);
+  } catch (e) {
+    console.warn(`[Vault] Could not park corrupt file ${name}:`, e);
+  }
+}
+
 export async function saveConversationToVault(conv: Conversation): Promise<boolean> {
+  // Extract embedded image data-URLs into the attachments folder first,
+  // so chat markdown stays small and readable.
+  const { conv: stripped, blobs } = externalizeAttachments(conv);
+
   // Handle fallback mode (IndexedDB)
   if (currentVaultState.isFallbackMode && indexedDBVault) {
     try {
-      const fileName = `${CHATS_FOLDER}/${formatDate(conv.createdAt)}-${conv.id}.md`;
-      const content = conversationToMarkdown(conv);
+      for (const blob of blobs) {
+        await indexedDBVault.saveFile(blob.path, dataUrlToBytes(blob.dataUrl).buffer as ArrayBuffer);
+      }
+      const fileName = `${CHATS_FOLDER}/${conversationFileName(stripped)}`;
+      const content = conversationToMarkdown(stripped);
       const encoder = new TextEncoder();
       await indexedDBVault.saveFile(fileName, encoder.encode(content).buffer);
       
@@ -635,12 +541,37 @@ export async function saveConversationToVault(conv: Conversation): Promise<boole
   if (!handle) return false;
 
   try {
+    for (const blob of blobs) {
+      await writeBlobToVault(handle, blob.path, blob.dataUrl);
+    }
     const chatsFolder = await getOrCreateFolder(handle, CHATS_FOLDER);
-    const fileName = `${formatDate(conv.createdAt)}-${conv.id}.md`;
-    const fileHandle = await chatsFolder.getFileHandle(fileName, { create: true });
-    const writable = await fileHandle.createWritable();
-    await writable.write(conversationToMarkdown(conv));
+    const fileName = `${conversationFileName(stripped)}`;
+    const markdown = conversationToMarkdown(stripped);
+    // Atomic write: write a temp file, then move() it over the target so a
+    // crash mid-write can never leave a truncated conversation.
+    const tmpHandle = await chatsFolder.getFileHandle(`.${fileName}.tmp`, { create: true });
+    const writable = await tmpHandle.createWritable();
+    await writable.write(markdown);
     await writable.close();
+    if (typeof (tmpHandle as any).move === 'function') {
+      try {
+        // move() atomically replaces the target when it exists.
+        await (tmpHandle as any).move(chatsFolder, fileName);
+      } catch {
+        // move() can fail on some browsers; fall back to a plain write.
+        await chatsFolder.removeEntry(`.${fileName}.tmp`, { recursive: false });
+        const fileHandle = await chatsFolder.getFileHandle(fileName, { create: true });
+        const direct = await fileHandle.createWritable();
+        await direct.write(markdown);
+        await direct.close();
+      }
+    } else {
+      const fileHandle = await chatsFolder.getFileHandle(fileName, { create: true });
+      const direct = await fileHandle.createWritable();
+      await direct.write(markdown);
+      await direct.close();
+      await chatsFolder.removeEntry(`.${fileName}.tmp`, { recursive: false });
+    }
     return true;
   } catch (err) {
     console.error('Failed to save conversation to vault:', err);
@@ -664,7 +595,14 @@ export async function loadConversationsFromVault(): Promise<Conversation[]> {
               const text = decoder.decode(content);
               const conv = markdownToConversation(text, filePath);
               if (conv && conv.messages.length > 0) {
-                conversations.push(conv);
+                // Resolve relative attachment markers back to data URLs.
+                const convWithAttachments = await inlineAttachments(conv, async (path, mimeType) => {
+                  const buffer = await indexedDBVault.readFile(path);
+                  return buffer ? bytesToDataUrl(buffer, mimeType) : null;
+                });
+                conversations.push(convWithAttachments);
+              } else {
+                await parkCorruptFile(indexedDBVault, filePath, text);
               }
             }
           } catch (e) {
@@ -695,7 +633,14 @@ export async function loadConversationsFromVault(): Promise<Conversation[]> {
           const content = await file.text();
           const conv = markdownToConversation(content, entry.name);
           if (conv && conv.messages.length > 0) {
-            conversations.push(conv);
+            // Resolve relative attachment markers back to data URLs.
+            const convWithAttachments = await inlineAttachments(conv, async (path, mimeType) => {
+              const buffer = await readBlobFromVault(handle, path);
+              return buffer ? bytesToDataUrl(buffer, mimeType) : null;
+            });
+            conversations.push(convWithAttachments);
+          } else {
+            await parkCorruptFileFSA(chatsFolder, entry.name, content);
           }
         } catch (e) {
           console.warn(`Failed to read file: ${entry.name}`, e);
@@ -710,17 +655,172 @@ export async function loadConversationsFromVault(): Promise<Conversation[]> {
   }
 }
 
+export interface VaultSearchResult {
+  conv: Conversation;
+  /** Messages (with attachments) that contain the query. */
+  matches: ChatMessage[];
+}
+
+/**
+ * Vault-wide text search over chat markdown. Case-insensitive substring
+ * match on message content. Only chat files are scanned (memory/scrapes
+ * are out of scope for a lazy first pass — add them when search is
+ * actually used beyond the Sidebar).
+ */
+export async function searchVault(query: string): Promise<VaultSearchResult[]> {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+
+  if (currentVaultState.isFallbackMode && indexedDBVault) {
+    const files = await indexedDBVault.listFiles(`${CHATS_FOLDER}/`);
+    const results: VaultSearchResult[] = [];
+    for (const filePath of files) {
+      if (!filePath.endsWith('.md')) continue;
+      try {
+        const content = await indexedDBVault.readFile(filePath);
+        if (!content) continue;
+        const conv = markdownToConversation(new TextDecoder().decode(content), filePath);
+        if (!conv) continue;
+        const matches = conv.messages.filter((m) => m.content.toLowerCase().includes(q));
+        if (matches.length > 0) {
+          const convWithAttachments = await inlineAttachments(conv, async (path, mimeType) => {
+            const buffer = await indexedDBVault.readFile(path);
+            return buffer ? bytesToDataUrl(buffer, mimeType) : null;
+          });
+          results.push({ conv: convWithAttachments, matches });
+        }
+      } catch {
+        // Skip unreadable files
+      }
+    }
+    return results.sort((a, b) => b.conv.updatedAt - a.conv.updatedAt);
+  }
+
+  const handle = await restoreVaultHandle();
+  if (!handle) return [];
+  try {
+    const chatsFolder = await getOrCreateFolder(handle, CHATS_FOLDER);
+    const results: VaultSearchResult[] = [];
+    for await (const entry of (chatsFolder as any).values()) {
+      if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue;
+      try {
+        const file = await entry.getFile();
+        const conv = markdownToConversation(await file.text(), entry.name);
+        if (!conv) continue;
+        const matches = conv.messages.filter((m) => m.content.toLowerCase().includes(q));
+        if (matches.length > 0) {
+          const convWithAttachments = await inlineAttachments(conv, async (path, mimeType) => {
+            const buffer = await readBlobFromVault(handle, path);
+            return buffer ? bytesToDataUrl(buffer, mimeType) : null;
+          });
+          results.push({ conv: convWithAttachments, matches });
+        }
+      } catch {
+        // Skip unreadable files
+      }
+    }
+    return results.sort((a, b) => b.conv.updatedAt - a.conv.updatedAt);
+  } catch (err) {
+    console.error('Failed to search vault:', err);
+    return [];
+  }
+}
+
+export interface VaultDiagnostics {
+  chatFileCount: number;
+  parseableCount: number;
+  corruptCount: number;
+  attachmentCount: number;
+  trashCount: number;
+  storageInfo: StorageInfo | null;
+}
+
+/**
+ * Vault Doctor scan: counts chat files, how many parse, how many were
+ * parked as corrupt, plus attachment/trash counts. Pure-ish: reads
+ * vault metadata only, never mutates.
+ */
+export async function diagnoseVault(): Promise<VaultDiagnostics> {
+  let chatFileCount = 0;
+  let parseableCount = 0;
+  let corruptCount = 0;
+  let attachmentCount = 0;
+  let trashCount = 0;
+  let storageInfo: StorageInfo | null = null;
+
+  if (currentVaultState.isFallbackMode && indexedDBVault) {
+    const files = await indexedDBVault.listFiles('');
+    for (const f of files) {
+      if (f.startsWith(`${CHATS_FOLDER}/`) && f.endsWith('.md')) {
+        chatFileCount++;
+        if (f.endsWith('.corrupt')) corruptCount++;
+        else {
+          const bytes = await indexedDBVault.readFile(f);
+          if (bytes && markdownToConversation(new TextDecoder().decode(bytes), f)) parseableCount++;
+        }
+      } else if (f.startsWith('attachments/')) {
+        attachmentCount++;
+      } else if (f.startsWith(`${TRASH_FOLDER}/`)) {
+        trashCount++;
+      }
+    }
+    storageInfo = await indexedDBVault.getStorageInfo();
+  } else {
+    const handle = await restoreVaultHandle();
+    if (handle) {
+      const chatsFolder = await getOrCreateFolder(handle, CHATS_FOLDER);
+      for await (const entry of (chatsFolder as any).values()) {
+        if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue;
+        chatFileCount++;
+        if (entry.name.endsWith('.corrupt')) {
+          corruptCount++;
+          continue;
+        }
+        const file = await entry.getFile();
+        if (markdownToConversation(await file.text(), entry.name)) parseableCount++;
+      }
+      try {
+        const attachmentsFolder = await getOrCreateFolder(handle, 'attachments');
+        for await (const convDir of (attachmentsFolder as any).values()) {
+          if (convDir.kind === 'directory') {
+            for await (const _f of (convDir as any).values()) attachmentCount++;
+          }
+        }
+      } catch {
+        // no attachments folder yet
+      }
+      try {
+        const trashFolder = await getOrCreateFolder(handle, TRASH_FOLDER);
+        for await (const entry of (trashFolder as any).values()) {
+          if (entry.kind === 'file') trashCount++;
+        }
+      } catch {
+        // no trash folder yet
+      }
+      storageInfo = await getVaultStorageInfo();
+    }
+  }
+
+  return { chatFileCount, parseableCount, corruptCount, attachmentCount, trashCount, storageInfo };
+}
+
 export async function deleteConversationFromVault(conv: Conversation): Promise<boolean> {
   // Handle fallback mode (IndexedDB)
   if (currentVaultState.isFallbackMode && indexedDBVault) {
     try {
-      const fileName = `${CHATS_FOLDER}/${formatDate(conv.createdAt)}-${conv.id}.md`;
+      const fileName = `${CHATS_FOLDER}/${conversationFileName(conv)}`;
+      const content = await indexedDBVault.readFile(fileName);
+      if (content) {
+        // Trash = copy into .trash/ then delete the original (IndexedDB
+        // has no rename primitive).
+        await indexedDBVault.saveFile(`${TRASH_FOLDER}/${conversationFileName(conv)}`, content);
+      }
       await indexedDBVault.deleteFile(fileName);
-      
+
       // Update storage info
       const storageInfo = await indexedDBVault.getStorageInfo();
       currentVaultState.storageInfo = storageInfo;
-      
+
       return true;
     } catch (err) {
       console.error('[Vault] Failed to delete conversation from fallback:', err);
@@ -734,11 +834,114 @@ export async function deleteConversationFromVault(conv: Conversation): Promise<b
 
   try {
     const chatsFolder = await getOrCreateFolder(handle, CHATS_FOLDER);
-    const fileName = `${formatDate(conv.createdAt)}-${conv.id}.md`;
+    const fileName = `${conversationFileName(conv)}`;
+    const trashFolder = await getOrCreateFolder(handle, TRASH_FOLDER);
+    const fileHandle = await chatsFolder.getFileHandle(fileName);
+    if (typeof (fileHandle as any).move === 'function') {
+      try {
+        await (fileHandle as any).move(trashFolder, fileName);
+        return true;
+      } catch {
+        // fall through to copy+delete
+      }
+    }
+    const file = await fileHandle.getFile();
+    const trashHandle = await trashFolder.getFileHandle(fileName, { create: true });
+    const writable = await trashHandle.createWritable();
+    await writable.write(await file.text());
+    await writable.close();
     await chatsFolder.removeEntry(fileName);
     return true;
   } catch (err) {
     console.error('Failed to delete conversation from vault:', err);
+    return false;
+  }
+}
+
+export interface TrashedConversation {
+  conv: Conversation;
+  fileName: string;
+}
+
+/** List conversations parked in `.trash/`. */
+export async function listTrashedConversations(): Promise<TrashedConversation[]> {
+  if (currentVaultState.isFallbackMode && indexedDBVault) {
+    const files = await indexedDBVault.listFiles(`${TRASH_FOLDER}/`);
+    const trashed: TrashedConversation[] = [];
+    for (const filePath of files) {
+      if (!filePath.endsWith('.md')) continue;
+      try {
+        const content = await indexedDBVault.readFile(filePath);
+        if (!content) continue;
+        const conv = markdownToConversation(new TextDecoder().decode(content), filePath);
+        if (conv) trashed.push({ conv, fileName: filePath });
+      } catch {
+        // skip
+      }
+    }
+    return trashed.sort((a, b) => b.conv.updatedAt - a.conv.updatedAt);
+  }
+
+  const handle = await restoreVaultHandle();
+  if (!handle) return [];
+  try {
+    const trashFolder = await getOrCreateFolder(handle, TRASH_FOLDER);
+    const trashed: TrashedConversation[] = [];
+    for await (const entry of (trashFolder as any).values()) {
+      if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue;
+      try {
+        const file = await entry.getFile();
+        const conv = markdownToConversation(await file.text(), entry.name);
+        if (conv) trashed.push({ conv, fileName: entry.name });
+      } catch {
+        // skip
+      }
+    }
+    return trashed.sort((a, b) => b.conv.updatedAt - a.conv.updatedAt);
+  } catch (err) {
+    console.error('Failed to list trashed conversations:', err);
+    return [];
+  }
+}
+
+/** Restore a trashed conversation back into `chats/`. */
+export async function restoreTrashedConversation(fileName: string): Promise<boolean> {
+  if (currentVaultState.isFallbackMode && indexedDBVault) {
+    try {
+      const content = await indexedDBVault.readFile(`${TRASH_FOLDER}/${fileName}`);
+      if (!content) return false;
+      await indexedDBVault.saveFile(`${CHATS_FOLDER}/${fileName}`, content);
+      await indexedDBVault.deleteFile(`${TRASH_FOLDER}/${fileName}`);
+      return true;
+    } catch (err) {
+      console.error('[Vault] Failed to restore conversation:', err);
+      return false;
+    }
+  }
+
+  const handle = await restoreVaultHandle();
+  if (!handle) return false;
+  try {
+    const trashFolder = await getOrCreateFolder(handle, TRASH_FOLDER);
+    const chatsFolder = await getOrCreateFolder(handle, CHATS_FOLDER);
+    const trashHandle = await trashFolder.getFileHandle(fileName);
+    if (typeof (trashHandle as any).move === 'function') {
+      try {
+        await (trashHandle as any).move(chatsFolder, fileName);
+        return true;
+      } catch {
+        // fall through to copy+delete
+      }
+    }
+    const file = await trashHandle.getFile();
+    const chatsHandle = await chatsFolder.getFileHandle(fileName, { create: true });
+    const writable = await chatsHandle.createWritable();
+    await writable.write(await file.text());
+    await writable.close();
+    await trashFolder.removeEntry(fileName);
+    return true;
+  } catch (err) {
+    console.error('Failed to restore conversation:', err);
     return false;
   }
 }
@@ -1399,6 +1602,72 @@ export async function saveScrapedPagesToVault(
     console.error('Failed to save scraped pages to vault:', err);
     return false;
   }
+}
+
+export interface ScrapeManifest {
+  /** Scrape file names (as stored in webscrape/) already ingested into RAG. */
+  ingested: string[];
+}
+
+const SCRAPE_MANIFEST_PATH = `${WEBSCRAPER_FOLDER}/manifest.json`;
+
+async function readScrapeManifest(): Promise<ScrapeManifest> {
+  if (currentVaultState.isFallbackMode && indexedDBVault) {
+    const bytes = await indexedDBVault.readFile(SCRAPE_MANIFEST_PATH);
+    if (!bytes) return { ingested: [] };
+    try {
+      return JSON.parse(new TextDecoder().decode(bytes)) as ScrapeManifest;
+    } catch {
+      return { ingested: [] };
+    }
+  }
+  const handle = await restoreVaultHandle();
+  if (!handle) return { ingested: [] };
+  try {
+    const folder = await getOrCreateFolder(handle, WEBSCRAPER_FOLDER);
+    const fileHandle = await folder.getFileHandle('manifest.json');
+    const file = await fileHandle.getFile();
+    return JSON.parse(await file.text()) as ScrapeManifest;
+  } catch {
+    return { ingested: [] };
+  }
+}
+
+async function writeScrapeManifest(manifest: ScrapeManifest): Promise<void> {
+  if (currentVaultState.isFallbackMode && indexedDBVault) {
+    await indexedDBVault.saveFile(
+      SCRAPE_MANIFEST_PATH,
+      new TextEncoder().encode(JSON.stringify(manifest)).buffer
+    );
+    return;
+  }
+  const handle = await restoreVaultHandle();
+  if (!handle) return;
+  try {
+    const folder = await getOrCreateFolder(handle, WEBSCRAPER_FOLDER);
+    const fileHandle = await folder.getFileHandle('manifest.json', { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(JSON.stringify(manifest));
+    await writable.close();
+  } catch (err) {
+    console.warn('Could not write scrape manifest:', err);
+  }
+}
+
+/**
+ * Scrape manifest: tracks which scrape files were already ingested into
+ * RAG, so one-click ingest is idempotent.
+ */
+export async function getScrapeManifest(): Promise<ScrapeManifest> {
+  return readScrapeManifest();
+}
+
+/** Mark scrape files as ingested (union with existing entries). */
+export async function markScrapesIngested(fileNames: string[]): Promise<void> {
+  const manifest = await readScrapeManifest();
+  const seen = new Set(manifest.ingested);
+  for (const f of fileNames) seen.add(f);
+  await writeScrapeManifest({ ingested: [...seen] });
 }
 
 export async function loadScrapedPagesFromVault(): Promise<{ query: string; pages: WebScrapedPage[]; savedAt: number; fileName: string }[]> {

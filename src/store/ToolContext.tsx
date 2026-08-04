@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
-import { ToolLevel, TOOL_SETTINGS } from '../types';
+import { ToolLevel, ToolRule, TOOL_SETTINGS } from '../types';
 import {
   createToolLevel,
   updateToolLevelAfterCall,
@@ -17,10 +17,12 @@ interface ToolLevelsState {
 export interface ToolContextType {
   toolSettings: ToolSettingsState;
   toolLevels: ToolLevelsState;
+  toolRules: Record<string, ToolRule>;
   isExecutingTool: boolean;
   activeTools: string[];
   toolApprovalState: Record<string, 'pending' | 'approved' | 'denied'>;
   toggleTool: (toolName: string) => void;
+  setToolRule: (toolName: string, rule: ToolRule) => void;
   resetToolSettings: () => void;
   getToolLevel: (toolId: string) => ToolLevel;
   recordToolCall: (toolId: string, success: boolean, durationMs: number) => void;
@@ -65,6 +67,17 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
     }
     return DEFAULT_TOOL_LEVELS;
   });
+  // Per-tool approval rules (`ask` | `allow` | `deny`). Consumed by the
+  // Agent Orchestrator via `applyToolRules` in the AppContext adapter.
+  const [toolRules, setToolRules] = useState<Record<string, ToolRule>>(() => {
+    try {
+      const saved = localStorage.getItem('mm_tool_rules');
+      if (saved) return JSON.parse(saved) as Record<string, ToolRule>;
+    } catch {
+      // fall through to empty
+    }
+    return {};
+  });
   const [isExecutingTool, setIsExecutingTool] = useState(false);
   const [activeTools] = useState<string[]>([]);
   const [toolApprovalState, setToolApprovalState] = useState<Record<string, 'pending' | 'approved' | 'denied'>>({});
@@ -86,12 +99,23 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
       // storage may be full or unavailable; ignore
     }
   }, [toolLevels]);
+  React.useEffect(() => {
+    try {
+      localStorage.setItem('mm_tool_rules', JSON.stringify(toolRules));
+    } catch {
+      // storage may be full or unavailable; ignore
+    }
+  }, [toolRules]);
 
   const toggleTool = useCallback((toolName: string) => {
     setToolSettings(prev => ({
       ...prev,
       enabledTools: { ...prev.enabledTools, [toolName]: !prev.enabledTools[toolName] },
     }));
+  }, []);
+
+  const setToolRule = useCallback((toolName: string, rule: ToolRule) => {
+    setToolRules(prev => ({ ...prev, [toolName]: rule }));
   }, []);
 
   const resetToolSettings = useCallback(() => {
@@ -149,10 +173,12 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
     <ToolContext.Provider value={{
       toolSettings,
       toolLevels,
+      toolRules,
       isExecutingTool,
       activeTools,
       toolApprovalState,
       toggleTool,
+      setToolRule,
       resetToolSettings,
       getToolLevel,
       recordToolCall,

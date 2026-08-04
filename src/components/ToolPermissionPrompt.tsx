@@ -9,6 +9,7 @@ import {
   Trash2,
   Terminal,
   Loader,
+  Play,
 } from 'lucide-react';
 
 interface ToolCall {
@@ -66,6 +67,7 @@ export const ToolPermissionPrompt: React.FC<ToolPermissionPromptProps> = ({
 
   const getToolIcon = (name: string) => {
     if (name === 'bash') return <Terminal size={14} />;
+    if (name === 'run_code') return <Play size={14} />;
     if (name.includes('delete')) return <Trash2 size={14} />;
     if (name.includes('write') || name.includes('edit')) return <FileEdit size={14} />;
     return <Shield size={14} />;
@@ -73,6 +75,7 @@ export const ToolPermissionPrompt: React.FC<ToolPermissionPromptProps> = ({
 
   const getToolRisk = (name: string): 'low' | 'medium' | 'high' => {
     if (name === 'bash') return 'high';
+    if (name === 'run_code') return 'medium';
     if (name.includes('delete')) return 'high';
     if (name.includes('write') || name.includes('edit')) return 'medium';
     return 'low';

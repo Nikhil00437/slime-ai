@@ -45,7 +45,8 @@ function TestComponent() {
       <button onClick={() => setIsSidebarOpen(false)}>Close Sidebar</button>
       <button onClick={() => setShowSettings(true)}>Show Settings</button>
       <button onClick={() => addQuickPrompt('Test', 'Hello world')}>Add Quick Prompt</button>
-      <button onClick={() => removeQuickPrompt('first')}>Remove Quick Prompt</button>
+      <button onClick={() => addQuickPrompt('', '   ')}>Add Empty Quick Prompt</button>
+      <button onClick={() => removeQuickPrompt(quickPrompts[quickPrompts.length - 1]?.id ?? '')}>Remove Quick Prompt</button>
       <button onClick={() => addToInputHistory('hello')}>Add To History</button>
       <button onClick={() => addToInputHistory('   ')}>Add Empty</button>
       <button onClick={() => setIsCompareMode(true)}>Enable Compare</button>
@@ -138,6 +139,21 @@ describe('SettingsContext', () => {
 
     await user.click(screen.getByRole('button', { name: 'Add Quick Prompt' }));
     expect(screen.getByTestId('quickPromptCount').textContent).toBe('1');
+
+    await user.click(screen.getByRole('button', { name: 'Remove Quick Prompt' }));
+    expect(screen.getByTestId('quickPromptCount').textContent).toBe('0');
+  });
+
+  it('ignores quick prompts with empty content', async () => {
+    const user = userEvent.setup();
+    render(
+      <SettingsProvider>
+        <TestComponent />
+      </SettingsProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Add Empty Quick Prompt' }));
+    expect(screen.getByTestId('quickPromptCount').textContent).toBe('0');
   });
 
   it('adds non-empty input to history and resets the index', async () => {

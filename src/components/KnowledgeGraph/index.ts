@@ -4,8 +4,6 @@
 
 export { default as KnowledgeGraph } from './KnowledgeGraph';
 export type { KnowledgeGraphHandle } from './KnowledgeGraph';
-export { Minimap } from './Minimap';
-export type { MinimapProps } from './Minimap';
 export type {
   GraphNode,
   GraphEdge,

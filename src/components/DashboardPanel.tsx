@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAnalytics } from '../store/AnalyticsContext';
+import { useProviders } from '../store/ProviderContext';
 import { TimeRange } from '../lib/analyticsStore';
 import {
   BarChart3,
@@ -37,6 +38,7 @@ export const DashboardPanel: React.FC = () => {
     exportJson,
     exportCsv,
   } = useAnalytics();
+  const { providers } = useProviders();
 
   const [activeTab, setActiveTab] = useState<'overview' | 'models' | 'tools' | 'prompts'>('overview');
 
@@ -103,6 +105,24 @@ export const DashboardPanel: React.FC = () => {
                 }`}
               >
                 {r}
+              </button>
+            ))}
+          </div>
+
+          {/* Provider Filter */}
+          <div className="flex items-center gap-1.5 bg-dark-800 p-1 rounded-xl border border-dark-700 max-w-64 overflow-x-auto">
+            {['all', ...providers.map((p) => p.name)].map((name) => (
+              <button
+                key={name}
+                onClick={() => setSelectedProvider(name)}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                  selectedProvider === name
+                    ? 'bg-emerald-500 text-slate-950 shadow-md font-bold'
+                    : 'text-dark-400 hover:text-white'
+                }`}
+                title={name === 'all' ? 'All providers' : `Filter by ${name}`}
+              >
+                {name}
               </button>
             ))}
           </div>

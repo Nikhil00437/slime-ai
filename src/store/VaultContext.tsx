@@ -9,6 +9,8 @@ import {
   isVaultConnected,
   getVaultName,
   saveEnvToVault,
+  listVaults,
+  switchVault as switchVaultHandle,
 } from '../api/vault';
 
 interface VaultState {
@@ -21,10 +23,13 @@ interface VaultState {
 
 export interface VaultContextType {
   vault: VaultState;
+  vaultRegistry: string[];
   userMemory: UserMemory | null;
   modelMemories: ModelMemory[];
   connectVault: () => Promise<boolean>;
   disconnectVault: () => void;
+  switchVault: (name: string) => Promise<boolean>;
+  refreshVaultRegistry: () => Promise<void>;
   syncConversations: () => Promise<void>;
   updateModelMemory: (modelId: string, provider: string, context: string) => Promise<void>;
   updateUserMemory: (memory: UserMemory) => Promise<void>;
@@ -48,6 +53,36 @@ export function VaultProvider({ children, initialVaultState }: { children: React
   });
   const [userMemory, setUserMemory] = useState<UserMemory | null>(null);
   const [modelMemories, setModelMemories] = useState<ModelMemory[]>([]);
+  const [vaultRegistry, setVaultRegistry] = useState<string[]>([]);
+
+  const refreshVaultRegistry = useCallback(async () => {
+    setVaultRegistry(await listVaults());
+  }, []);
+
+  // Automatically attempt restoring vault connection on app mount / refresh
+  React.useEffect(() => {
+    async function autoRestoreVault() {
+      if (!checkFileSystemAccess()) return;
+      try {
+        const handle = await restoreVaultHandle();
+        if (handle) {
+          const connected = isVaultConnected();
+          const name = getVaultName() || handle.name;
+          setVault(prev => ({
+            ...prev,
+            vaultConnected: true,
+            vaultName: name,
+            isFallbackMode: false,
+          }));
+          console.log('[VaultContext] Auto-restored Obsidian vault handle:', name);
+        }
+        await refreshVaultRegistry();
+      } catch (err) {
+        console.warn('[VaultContext] Auto-restore vault handle error:', err);
+      }
+    }
+    autoRestoreVault();
+  }, [refreshVaultRegistry]);
 
   const connectVault = useCallback(async (): Promise<boolean> => {
     if (!checkFileSystemAccess()) {
@@ -92,6 +127,7 @@ export function VaultProvider({ children, initialVaultState }: { children: React
         lastSyncTime: connected ? Date.now() : prev.lastSyncTime,
         isFallbackMode: !checkFileSystemAccess(),
       }));
+      await refreshVaultRegistry();
 
       return connected;
     } catch (err) {
@@ -99,7 +135,21 @@ export function VaultProvider({ children, initialVaultState }: { children: React
       setVault(prev => ({ ...prev, isSyncing: false }));
       return false;
     }
-  }, []);
+  }, [refreshVaultRegistry]);
+
+  const switchVault = useCallback(async (name: string): Promise<boolean> => {
+    const ok = await switchVaultHandle(name);
+    if (ok) {
+      setVault(prev => ({
+        ...prev,
+        vaultConnected: true,
+        vaultName: getVaultName(),
+        lastSyncTime: Date.now(),
+      }));
+      await refreshVaultRegistry();
+    }
+    return ok;
+  }, [refreshVaultRegistry]);
 
   const disconnectVault = useCallback(() => {
     setVault(prev => ({ ...prev, vaultConnected: false, vaultName: null, lastSyncTime: null }));
@@ -172,10 +222,13 @@ export function VaultProvider({ children, initialVaultState }: { children: React
   return (
     <VaultContext.Provider value={{
       vault,
+      vaultRegistry,
       userMemory,
       modelMemories,
       connectVault,
       disconnectVault,
+      switchVault,
+      refreshVaultRegistry,
       syncConversations,
       updateModelMemory,
       updateUserMemory,

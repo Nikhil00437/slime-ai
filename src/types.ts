@@ -30,6 +30,17 @@ export interface ModelInfo {
   isFavorite?: boolean;
 }
 
+/**
+ * Synthetic picker entry that turns on per-message smart routing
+ * (`routeModel` in src/api/agent/routeModel.ts). When active, each
+ * send resolves the best real model for the prompt at send time.
+ */
+export const AUTO_MODEL: ModelInfo = {
+  id: 'auto',
+  name: 'Auto (smart routing)',
+  provider: 'ollama',
+};
+
 export interface ToolCall {
   id: string;
   type: 'function';
@@ -154,10 +165,16 @@ export interface Conversation {
   modelId: string;
   provider: ProviderType;
   isPinned?: boolean;
+  // Fork lineage: set when this conversation was branched off another.
+  parentId?: string;
+  forkPointMessageId?: string;
+  branchDepth?: number;
   lastModelId?: string;
   favoriteModels?: string[];
   modelIds?: string[];
   memoryEnabled?: boolean;
+  /** Attached RAG knowledge base; its top chunks are injected into every turn. */
+  ragKnowledgeBaseId?: string;
   agentSteps?: AgentStep[];
   sidebarData?: any;
 }
@@ -241,7 +258,6 @@ export interface AppSettings {
   personalityGenerationModel: string;
   // Chat persistence
   autoSaveInterval: number;
-  offlineQueueEnabled: boolean;
   conflictResolution: 'local' | 'remote' | 'newest' | 'manual';
   lastSyncTimestamp: number | null;
   // Loop execution
@@ -457,7 +473,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   personalityGenerationModel: '',
   // Chat persistence
   autoSaveInterval: 30,
-  offlineQueueEnabled: true,
   conflictResolution: 'newest',
   lastSyncTimestamp: null,
   // Loop execution
@@ -729,12 +744,22 @@ export function getToolRankFromLevel(level: number): ToolRank {
   return 'basic';
 }
 
+/**
+ * Per-tool approval rule, set by the user in Settings → Tools:
+ * - `ask`   — always pause for user approval before running
+ * - `allow` — auto-approve, never prompt
+ * - `deny`  — block the tool outright (policy; cannot be approved away)
+ * When unset, behavior falls back to `requiresApproval`.
+ */
+export type ToolRule = 'ask' | 'allow' | 'deny';
+
 export interface ToolSettings {
   enabled: boolean;
   requiresVault: boolean;
   description: string;
   category: 'filesystem' | 'web' | 'utility';
   requiresApproval?: boolean;
+  rule?: ToolRule;
 }
 
 export const TOOL_SETTINGS: Record<string, ToolSettings> = {
@@ -750,19 +775,9 @@ export const TOOL_SETTINGS: Record<string, ToolSettings> = {
   web_search: { enabled: true, requiresVault: false, description: "Search the web", category: 'web' },
   web_fetch: { enabled: true, requiresVault: false, description: "Fetch URL content", category: 'web' },
   calculate: { enabled: true, requiresVault: false, description: "Math calculations", category: 'utility' },
+  run_code: { enabled: true, requiresVault: false, description: "Execute JavaScript/TypeScript in a sandboxed Web Worker", category: 'utility', requiresApproval: true },
   codesearch: { enabled: true, requiresVault: false, description: "Search code using Exa Code API", category: 'web' },
   bash: { enabled: true, requiresVault: false, description: "Execute bash command", category: 'utility', requiresApproval: true },
-  // Browser automation tools
-  browser_navigate: { enabled: true, requiresVault: false, description: "Navigate to a URL", category: 'web' },
-  browser_scrape: { enabled: true, requiresVault: false, description: "Scrape page content", category: 'web' },
-  browser_screenshot: { enabled: true, requiresVault: false, description: "Take a screenshot", category: 'web' },
-  browser_act: { enabled: true, requiresVault: false, description: "Perform browser action (click, fill, scroll)", category: 'web', requiresApproval: true },
-  browser_get_cookies: { enabled: true, requiresVault: true, description: "Get browser cookies", category: 'web' },
-  browser_set_cookies: { enabled: true, requiresVault: true, description: "Set browser cookies", category: 'web', requiresApproval: true },
-  browser_close: { enabled: true, requiresVault: false, description: "Close browser session", category: 'web' },
-  browser_save_cookies: { enabled: true, requiresVault: true, description: "Save cookies to vault", category: 'web' },
-  browser_load_cookies: { enabled: true, requiresVault: true, description: "Load cookies from vault", category: 'web' },
-  browser_history: { enabled: true, requiresVault: false, description: "Get browser history", category: 'web' },
   // Playwright CLI browser automation
   pw_browser: { enabled: true, requiresVault: false, description: "Playwright CLI browser automation (navigate, click, type, extract)", category: 'web' },
   pw_run: { enabled: true, requiresVault: false, description: "Run Playwright CLI command", category: 'web' },

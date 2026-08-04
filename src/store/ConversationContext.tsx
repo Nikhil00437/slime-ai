@@ -1,13 +1,15 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
 import { Conversation, ChatMessage, SidebarBlockType, ProcessingStep, CodeBlock } from '../types';
 import { Attachment } from '../components/AttachmentInput';
+import { forkConversation } from '../api/conversation/fork';
+import { conversationToObsidian } from '../api/conversation/serializer';
 
 export interface ConversationContextType {
   conversations: Conversation[];
   activeConversationId: string | null;
   activeConversation: Conversation | null;
   createConversation: (modelId?: string, provider?: string) => string;
-  setActiveConversation: (id: string) => void;
+  setActiveConversation: (id: string | null) => void;
   deleteConversation: (id: string) => void;
   clearAllConversations: () => void;
   clearConversationMessages: (id: string) => void;
@@ -24,6 +26,12 @@ export interface ConversationContextType {
    * responsible for any file-download/Blob wiring.
    */
   exportConversationMarkdown: (id: string) => string | null;
+  /**
+   * Render a single conversation as an Obsidian-compatible Markdown
+   * note (wikilink images, Slime markers stripped). Returns `null`
+   * when no conversation with the given id exists.
+   */
+  exportConversationObsidian: (id: string) => string | null;
   /**
    * Serialise the current conversations list (with streaming flags
    * cleared) into a plain JSON-serialisable shape. Used for the
@@ -104,7 +112,7 @@ export function ConversationProvider({ children, initialConversations }: { child
     return id;
   }, []);
 
-  const setActiveConversation = useCallback((id: string) => {
+  const setActiveConversation = useCallback((id: string | null) => {
     setActiveConversationId(id);
   }, []);
 
@@ -150,18 +158,12 @@ export function ConversationProvider({ children, initialConversations }: { child
   const branchConversation = useCallback((messageId: string) => {
     const parent = conversations.find(c => c.messages.some(m => m.id === messageId));
     if (!parent) return;
-    const branchIndex = parent.messages.findIndex(m => m.id === messageId);
     const newId = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-    const branched: Conversation = {
-      id: newId,
-      title: `${parent.title} (Branch)`,
-      messages: parent.messages.slice(0, branchIndex + 1),
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      modelId: parent.modelId,
-      provider: parent.provider,
-      isPinned: false,
-    };
+    // Number among the parent's existing forks so sibling titles dedupe.
+    const branchNumber =
+      conversations.filter(c => c.parentId === parent.id).length + 1;
+    const branched = forkConversation(parent, messageId, { newId, branchNumber });
+    if (!branched) return;
     setConversations(prev => [branched, ...prev]);
     setActiveConversationId(newId);
   }, [conversations]);
@@ -208,6 +210,15 @@ export function ConversationProvider({ children, initialConversations }: { child
       content += `${role}:\n${msg.content}\n\n---\n\n`;
     }
     return content;
+  }, [conversations]);
+
+  /**
+   * Obsidian export of a single conversation. Pure: no IO.
+   */
+  const exportConversationObsidian = useCallback((id: string): string | null => {
+    const conv = conversations.find(c => c.id === id);
+    if (!conv) return null;
+    return conversationToObsidian(conv);
   }, [conversations]);
 
   /**
@@ -342,6 +353,7 @@ export function ConversationProvider({ children, initialConversations }: { child
       addMessage,
       updateMessage,
       exportConversationMarkdown,
+      exportConversationObsidian,
       exportConversationsAsJson,
       importConversationsFromJson,
       toggleMemoryEnabled,

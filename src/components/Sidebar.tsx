@@ -3,9 +3,14 @@ import { createPortal } from 'react-dom';
 import { useProviders } from '../store/ProviderContext';
 import { useConversations } from '../store/ConversationContext';
 import { useSettings } from '../store/SettingsContext';
+import { useVault } from '../store/VaultContext';
+import { useTools } from '../store/ToolContext';
+import { useRag } from '../store/RagContext';
+import { buildBackup, isBackupEnvelope } from '../api/backup/backup';
+import { listTrashedConversations, restoreTrashedConversation, TrashedConversation } from '../api/vault';
 import { SettingsPanel } from './SettingsPanel';
 import { Conversation } from '../types';
-import { Plus, MessageSquare, Trash2, ChevronDown, ChevronUp, Settings, Cpu, Bot, Globe, Server, Zap, Search, Pin, Star, MoreVertical, Copy, GitBranch, Pencil, Download, User, Bug, BookOpen, Database, HelpCircle, Command, Menu, BarChart3, Activity } from 'lucide-react';
+import { Plus, MessageSquare, Trash2, ChevronDown, ChevronUp, Settings, Cpu, Bot, Globe, Server, Zap, Search, Pin, Star, MoreVertical, Copy, GitBranch, Pencil, Download, User, Bug, BookOpen, Database, HelpCircle, Command, Menu, BarChart3, Activity, RotateCcw } from 'lucide-react';
 import logoUrl from '../assets/logo.jpg';
 
 // Error Boundary Component
@@ -65,6 +70,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
     renameConversation,
     branchConversation,
     exportConversationMarkdown,
+    exportConversationObsidian,
     exportConversationsAsJson,
     importConversationsFromJson,
   } = useConversations();
@@ -84,6 +90,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
     showSettings,
     setShowSettings,
   } = useSettings();
+
+  const { userMemory, updateUserMemory } = useVault();
+  const { toolLevels, mergeVaultToolLevels } = useTools();
+  const { snapshotBackup, restoreBackup } = useRag();
 
   /**
    * Download a single conversation as Markdown. The actual file
@@ -105,13 +115,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
   };
 
   /**
-   * Download the full app data (conversations + relevant settings) as
-   * a JSON file. Settings handling stays in the component so the
-   * focused contexts do not depend on each other.
+   * Download the full backup (conversations + settings + memory +
+   * tool levels + RAG store) as a versioned JSON envelope. API keys
+   * are deliberately excluded — a backup file must stay safe to
+   * share or store.
    */
-  const handleExportAll = () => {
+  const handleExportAll = async () => {
     const { conversations: convs } = exportConversationsAsJson();
-    const payload = {
+    const rag = await snapshotBackup();
+    const payload = buildBackup({
       conversations: convs,
       settings: {
         temperature: settings.temperature,
@@ -128,8 +140,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
         showTokenCount: settings.showTokenCount,
         showCostEstimate: settings.showCostEstimate,
       },
-      exportedAt: Date.now(),
-    };
+      userMemory,
+      toolLevels: toolLevels.levels,
+      rag,
+    });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -140,21 +154,34 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
   };
 
   /**
-   * Parse an imported JSON file and merge it. Conversations go to
+   * Parse an imported backup file and merge it. Conversations go to
    * the focused `ConversationContext`; settings merge into the
-   * focused `SettingsContext`. The contexts are decoupled by design.
+   * focused `SettingsContext`; memory, tool levels, and the RAG
+   * store go to their owners. The whole file is validated against
+   * the envelope shape before any state is touched. Legacy partial
+   * payloads (conversations and/or settings only) still import.
    */
   const handleImport = async (text: string) => {
     try {
-      const parsed = JSON.parse(text) as {
-        conversations?: Conversation[];
-        settings?: Partial<typeof settings>;
-      };
+      const parsed = JSON.parse(text) as unknown;
+      if (!isBackupEnvelope(parsed)) {
+        console.error('Failed to import data: not a valid backup file');
+        return;
+      }
       if (parsed.conversations && Array.isArray(parsed.conversations)) {
         importConversationsFromJson(parsed.conversations);
       }
       if (parsed.settings) {
         setSettings(prev => ({ ...prev, ...parsed.settings }));
+      }
+      if (parsed.userMemory) {
+        await updateUserMemory(parsed.userMemory);
+      }
+      if (parsed.toolLevels && Object.keys(parsed.toolLevels).length > 0) {
+        mergeVaultToolLevels(parsed.toolLevels);
+      }
+      if (parsed.rag) {
+        await restoreBackup(parsed.rag);
       }
     } catch (err) {
       console.error('Failed to import data', err);
@@ -197,6 +224,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
   const [showProfileDropdown, setShowProfileDropdown] = useState(false);
   const [swipedConvId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [showTrash, setShowTrash] = useState(false);
+  const [trashed, setTrashed] = useState<TrashedConversation[]>([]);
+  const [trashLoading, setTrashLoading] = useState(false);
 
   const toggleProvider = (id: string) => {
     setExpandedProviders((prev) => {
@@ -263,12 +293,19 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
     });
   };
 
-  // Sort conversations: pinned first, then by updatedAt
-  const sortedConversations = [...conversations].sort((a, b) => {
-    if (a.isPinned && !b.isPinned) return -1;
-    if (!a.isPinned && b.isPinned) return 1;
-    return b.updatedAt - a.updatedAt;
-  });
+  // Sort conversations: pinned first, then by updatedAt (only list non-empty chats)
+  const sortedConversations = [...conversations]
+    .filter(c => c.messages.length > 0)
+    .sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1;
+      if (!a.isPinned && b.isPinned) return 1;
+      return b.updatedAt - a.updatedAt;
+    });
+
+  const handleStartNewChat = () => {
+    setActiveConversation(null);
+    onTabChange?.('chat');
+  };
 
   return (
     <>
@@ -278,100 +315,86 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
           className="fixed inset-0 bg-black/60 z-30 lg:hidden"
           onClick={() => setIsSidebarOpen(false)}
         />
-      )}
-
-      <div
-        className={`fixed lg:relative lg:h-full inset-y-0 left-0 z-40 flex flex-col glass border-r border-slime-500/10 transition-all duration-300 ${isSidebarOpen ? 'w-72' : 'w-0 lg:w-16'
+      )}      <div
+        className={`fixed lg:relative lg:h-full inset-y-0 left-0 z-40 flex flex-col glass border-r border-slime-500/10 transition-all duration-300 ${isSidebarOpen ? 'w-72' : 'w-0 lg:w-14'
           } overflow-hidden`}
       >
         {!isSidebarOpen ? (
           /* Collapsed sidebar - Modern vertical navigation strip */
-          <div className="w-16 flex flex-col items-center h-full min-w-[64px] py-4 bg-dark-950/40 backdrop-blur-xl">
+          <div className="w-14 flex flex-col items-center h-full min-w-[56px] py-2.5 bg-dark-950/60 backdrop-blur-xl">
             {/* Expand Toggle Button */}
             <button
               onClick={() => setIsSidebarOpen(true)}
-              className="p-3 text-dark-500 hover:text-dark-100 hover:bg-dark-800/60 rounded-xl transition-all duration-200 sidebar-icon-btn border border-transparent hover:border-dark-700/20 cursor-pointer"
+              className="p-2 text-dark-500 hover:text-dark-100 hover:bg-dark-800/60 rounded-lg transition-all duration-200 sidebar-icon-btn border border-transparent hover:border-dark-700/20 cursor-pointer"
               title="Expand Sidebar"
             >
-              <Menu size={20} />
+              <Menu size={17} />
             </button>
 
             {/* New Chat Button */}
             <button
-              onClick={() => {
-                createConversation();
-                onTabChange?.('chat');
-              }}
-              className="p-3 mt-4 text-slime-400 hover:text-slime-300 bg-slime-500/10 hover:bg-slime-500/20 rounded-xl transition-all duration-200 sidebar-icon-btn border border-slime-500/20 hover:border-slime-500/40 shadow-sm shadow-slime-500/5 hover:shadow-slime-500/15 cursor-pointer"
-              title="New Chat"
+              onClick={handleStartNewChat}
+              className={`p-2 mt-1.5 rounded-lg transition-all duration-200 sidebar-icon-btn border cursor-pointer ${
+                activeTab === 'chat'
+                  ? 'bg-slime-500/10 text-slime-400 border-slime-500/30 shadow-sm shadow-slime-500/10'
+                  : 'text-slime-400 hover:text-slime-300 bg-slime-500/10 hover:bg-slime-500/20 border-slime-500/20 shadow-sm shadow-slime-500/5'
+              }`}
+              title="New Chat / Chat View"
             >
-              <Plus size={20} />
+              <Plus size={17} />
             </button>
 
             {/* Subtle Divider */}
-            <div className="w-8 border-b border-dark-800/80 my-4" />
+            <div className="w-6 border-b border-dark-800/80 my-2" />
 
             {/* Vertical App Tab Navigation */}
-            <div className="flex flex-col gap-2 w-full px-2">
-              <button
-                onClick={() => onTabChange?.('chat')}
-                className={`p-3 rounded-xl transition-all duration-200 flex items-center justify-center border cursor-pointer ${
-                  activeTab === 'chat'
-                    ? 'bg-slime-500/10 text-slime-400 border-slime-500/20 shadow-sm shadow-slime-500/10'
-                    : 'text-dark-500 hover:text-slime-400 hover:bg-slime-500/5 border-transparent'
-                }`}
-                title="Chat"
-              >
-                <MessageSquare size={20} />
-              </button>
-
+            <div className="flex flex-col gap-1 w-full px-1.5">
               <button
                 onClick={() => onTabChange?.('dashboard')}
-                className={`p-3 rounded-xl transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
                   activeTab === 'dashboard'
                     ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20 shadow-sm shadow-emerald-500/10'
                     : 'text-dark-500 hover:text-emerald-400 hover:bg-emerald-500/5 border-transparent'
                 }`}
                 title="Usage & Analytics Dashboard"
               >
-                <BarChart3 size={20} />
+                <BarChart3 size={17} />
               </button>
 
               <button
                 onClick={() => onTabChange?.('scraper')}
-                className={`p-3 rounded-xl transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
                   activeTab === 'scraper'
                     ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20 shadow-sm shadow-cyan-500/10'
                     : 'text-dark-500 hover:text-cyan-400 hover:bg-cyan-500/5 border-transparent'
                 }`}
                 title="Web Scraper"
               >
-                <Bug size={20} />
+                <Bug size={17} />
               </button>
 
               <button
                 onClick={() => onTabChange?.('memory')}
-                className={`p-3 rounded-xl transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
                   activeTab === 'memory'
                     ? 'bg-violet-500/10 text-violet-400 border-violet-500/20 shadow-sm shadow-violet-500/10'
                     : 'text-dark-500 hover:text-violet-400 hover:bg-violet-500/5 border-transparent'
                 }`}
                 title="Memory"
               >
-                <Database size={20} />
+                <Database size={17} />
               </button>
-
 
               <button
                 onClick={() => onTabChange?.('settings')}
-                className={`p-3 rounded-xl transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
                   activeTab === 'settings'
                     ? 'bg-dark-800/60 text-dark-100 border-dark-700/50 shadow-sm'
                     : 'text-dark-500 hover:text-dark-200 hover:bg-dark-800/40 border-transparent'
                 }`}
                 title="Settings"
               >
-                <Settings size={20} />
+                <Settings size={17} />
               </button>
             </div>
 
@@ -379,16 +402,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
             <div className="flex-1" />
 
             {/* User Profile avatar shortcut */}
-            <div className="mb-2">
+            <div className="mb-1">
               <button
                 onClick={() => {
                   setIsSidebarOpen(true);
                   onTabChange?.('settings');
                 }}
-                className="w-10 h-10 rounded-full bg-slime-500/10 hover:bg-slime-500/20 border border-slime-500/20 hover:border-slime-500/40 flex items-center justify-center transition-all duration-200 cursor-pointer shadow-md shadow-slime-500/5"
+                className="w-8 h-8 rounded-full bg-slime-500/10 hover:bg-slime-500/20 border border-slime-500/20 hover:border-slime-500/40 flex items-center justify-center transition-all duration-200 cursor-pointer shadow-md shadow-slime-500/5"
                 title="Profile & Settings"
               >
-                <User size={18} className="text-slime-400" />
+                <User size={15} className="text-slime-400" />
               </button>
             </div>
           </div>
@@ -414,10 +437,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
 
               {/* New Chat Button */}
               <button
-                onClick={() => {
-                  createConversation();
-                  onTabChange?.('chat');
-                }}
+                onClick={handleStartNewChat}
                 className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-medium text-dark-900 bg-gradient-to-r from-slime-500 to-teal-500 hover:from-slime-400 hover:to-teal-400 new-chat-btn shadow-md shadow-slime-500/20 hover:shadow-slime-500/30 transition-all duration-200 cursor-pointer"
               >
                 <Plus size={18} />
@@ -503,9 +523,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                           return (
                             <div
                               key={conv.id}
-                              className={`group sidebar-conversation-item flex items-start gap-2 mx-2 px-3 py-2.5 rounded-xl cursor-pointer transition-all duration-150 ${activeConversationId === conv.id
-                                  ? 'active text-dark-100 bg-slime-500/8 border border-slime-500/20 font-medium shadow-sm shadow-slime-500/5'
-                                  : 'text-dark-400 hover:text-dark-200 border border-transparent hover:bg-dark-800/30'
+                              title={conv.parentId ? `Forked conversation (depth ${conv.branchDepth ?? 1})` : undefined}
+                              className={`group sidebar-conversation-item flex items-center justify-between gap-2 mx-1.5 px-2.5 py-1.5 rounded-lg cursor-pointer transition-all duration-150 ${activeConversationId === conv.id
+                                  ? 'active text-slime-400 bg-slime-500/10 border border-slime-500/20 font-medium shadow-sm shadow-slime-500/5'
+                                  : 'text-dark-400 hover:text-dark-100 border border-transparent hover:bg-dark-800/40'
                                 } ${conv.isPinned ? 'bg-dark-850/40 border border-dark-800/60' : ''} ${swipedConvId === conv.id ? 'bg-red-900/30' : ''}`}
                               onTouchStart={(e) => setTouchStartX(e.touches[0].clientX)}
                               onTouchEnd={(e) => {
@@ -518,34 +539,30 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                                 }
                                 setTouchStartX(null);
                               }}
+                              onClick={() => {
+                                setActiveConversation(conv.id);
+                                onTabChange?.('chat');
+                              }}
                             >
-                              <button
-                                onClick={() => {
-                                  setActiveConversation(conv.id);
-                                  onTabChange?.('chat');
-                                }}
-                                className="flex-1 flex flex-col items-start gap-1 text-left min-w-0 cursor-pointer"
-                              >
-                                <div className="flex items-center gap-2 w-full">
-                                  {conv.isPinned && <Pin size={10} className="text-amber-400 shrink-0 pin-icon animate-pulse" />}
-                                  <MessageSquare size={13} className="shrink-0 mt-0.5 opacity-70" />
-                                  <span className="truncate text-sm font-medium">{conv.title}</span>
-                                </div>
-                                {lastMessagePreview && (
-                                  <span className="text-xs text-dark-500 truncate w-full pl-5">
-                                    {lastMessagePreview}
-                                  </span>
+                              <div className="flex items-center gap-2 min-w-0 flex-1 select-none">
+                                {conv.parentId ? (
+                                  <GitBranch
+                                    size={13}
+                                    className="text-purple-400 shrink-0"
+                                    style={{
+                                      marginLeft: Math.min(conv.branchDepth ?? 1, 3) * 5,
+                                    }}
+                                  />
+                                ) : conv.isPinned ? (
+                                  <Pin size={12} className="text-amber-400 shrink-0 pin-icon animate-pulse" />
+                                ) : (
+                                  <MessageSquare size={13} className={`shrink-0 opacity-80 ${activeConversationId === conv.id ? 'text-slime-400' : 'text-dark-500'}`} />
                                 )}
-                                <span className="text-[9px] text-dark-600 pl-5">
-                                  {getRelativeTime(conv.updatedAt)} • {conv.messages.length} msgs
-                                </span>
-                              </button>
-                              {conv.messages.length > 0 && activeConversationId !== conv.id && (
-                                <span className="w-1.5 h-1.5 bg-slime-500 rounded-full shrink-0 mt-2.5 unread-indicator" />
-                              )}
+                                <span className="truncate text-xs font-medium tracking-tight flex-1">{conv.title}</span>
+                              </div>
 
                               {/* Conversation menu button */}
-                              <div className="relative">
+                              <div className="relative shrink-0 flex items-center">
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -564,6 +581,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                                     }
                                   }}
                                   className="p-1 text-dark-500 hover:text-dark-100 conv-menu-btn btn-press opacity-0 group-hover:opacity-100 transition-opacity rounded cursor-pointer"
+                                  title="Session options"
                                 >
                                   <MoreVertical size={12} />
                                 </button>
@@ -667,6 +685,23 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                           </button>
 
                           <div className="h-[1px] bg-dark-800 my-1" />
+
+                          <button
+                            onClick={async () => {
+                              setShowProfileDropdown(false);
+                              setShowTrash(true);
+                              setTrashLoading(true);
+                              try {
+                                setTrashed(await listTrashedConversations());
+                              } finally {
+                                setTrashLoading(false);
+                              }
+                            }}
+                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-dark-300 hover:bg-dark-800 hover:text-red-300 transition-colors text-left cursor-pointer"
+                          >
+                            <Trash2 size={14} className="text-red-400 shrink-0" />
+                            <span>Trash ({trashed.length})</span>
+                          </button>
 
                           <button
                             onClick={() => {
@@ -808,6 +843,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
               <button
                 onClick={(e) => {
                   e.stopPropagation();
+                  const md = exportConversationObsidian(showConvMenuId);
+                  if (md) {
+                    const conv = conversations.find(c => c.id === showConvMenuId);
+                    const safeTitle = (conv?.title || 'conversation').replace(/[^a-z0-9]/gi, '_');
+                    const blob = new Blob([md], { type: 'text/markdown' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${safeTitle}-obsidian.md`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }
+                  closeMenu();
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-dark-300 hover:bg-dark-700/40 text-left"
+              >
+                <BookOpen size={12} /> Export to Obsidian
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
                   deleteConversation(showConvMenuId);
                   closeMenu();
                 }}
@@ -819,6 +875,44 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
           </div>
         </>,
         document.body
+      )}
+
+      {/* Trash modal */}
+      {showTrash && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => setShowTrash(false)}>
+          <div className="bg-dark-800/95 backdrop-blur-xl border border-dark-700/40 rounded-xl p-4 w-96 max-h-[70vh] flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-dark-100 text-sm font-medium">Trash</h3>
+              <button onClick={() => setShowTrash(false)} className="text-dark-500 hover:text-dark-200 text-sm cursor-pointer">✕</button>
+            </div>
+            <div className="overflow-y-auto flex-1 space-y-2">
+              {trashLoading && <p className="text-dark-500 text-xs">Loading…</p>}
+              {!trashLoading && trashed.length === 0 && (
+                <p className="text-dark-500 text-xs">Trash is empty. Deleted chats are parked here for recovery.</p>
+              )}
+              {trashed.map(({ conv, fileName }) => (
+                <div key={fileName} className="flex items-center gap-2 bg-dark-900/60 border border-dark-700/40 rounded-lg px-3 py-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs text-dark-100 truncate">{conv.title}</p>
+                    <p className="text-[10px] text-dark-500">{new Date(conv.updatedAt).toLocaleString()}</p>
+                  </div>
+                  <button
+                    onClick={async () => {
+                      const ok = await restoreTrashedConversation(fileName);
+                      if (ok) {
+                        setTrashed((prev) => prev.filter((t) => t.fileName !== fileName));
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2 py-1 bg-slime-500/20 hover:bg-slime-500/30 text-slime-300 text-xs rounded-lg cursor-pointer"
+                    title="Restore to chats"
+                  >
+                    <RotateCcw size={12} /> Restore
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
     </>
   );

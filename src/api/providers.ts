@@ -245,8 +245,11 @@ export async function detectGeminiModels(apiKey: string): Promise<ModelInfo[]> {
   const timeoutId = setTimeout(() => controller.abort(), 10000);
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`,
-      { signal: controller.signal }
+      'https://generativelanguage.googleapis.com/v1beta/models',
+      {
+        headers: { 'x-goog-api-key': apiKey },
+        signal: controller.signal,
+      }
     );
     clearTimeout(timeoutId);
     if (!res.ok) return fallbackModels;
@@ -482,7 +485,8 @@ export async function checkProviderHealth(
         }
         break;
       case 'gemini':
-        url = `${baseUrl}/models?key=${apiKey}`;
+        url = `${baseUrl}/models`;
+        if (apiKey) headers['x-goog-api-key'] = apiKey;
         break;
       case 'grok':
         url = `${baseUrl}/models`;
@@ -591,7 +595,46 @@ export async function streamChatCompletion(
   images?: ImageAttachment[],
   tools?: ToolDefinition[]
 ): Promise<void> {
-  
+  const STREAM_INACTIVITY_TIMEOUT_MS = 10000; // 10 seconds
+  let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const resetInactivityTimer = () => {
+    if (inactivityTimer) clearTimeout(inactivityTimer);
+    inactivityTimer = setTimeout(() => {
+      safeCallbacks.onError('Stream inactivity timeout: No data received within 10s');
+    }, STREAM_INACTIVITY_TIMEOUT_MS);
+  };
+
+  const clearInactivityTimer = () => {
+    if (inactivityTimer) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = null;
+    }
+  };
+
+  // Start 10-second inactivity watchdog
+  resetInactivityTimer();
+
+  const safeCallbacks: StreamCallbacks = {
+    onChunk: (text) => {
+      resetInactivityTimer();
+      callbacks?.onChunk(text);
+    },
+    onToolCalls: (deltas) => {
+      resetInactivityTimer();
+      callbacks?.onToolCalls?.(deltas);
+    },
+    onComplete: (usage) => {
+      clearInactivityTimer();
+      callbacks?.onComplete(usage);
+    },
+    onError: (err) => {
+      clearInactivityTimer();
+      callbacks?.onError(err);
+    },
+  };
+  const wrappedCallbacks = safeCallbacks;
+
   if (provider === 'ollama') {
     const endpoint = `${baseUrl}/api/chat`;
     const ollamaMessages = [
@@ -847,7 +890,7 @@ export async function streamChatCompletion(
   }
 
   if (provider === 'gemini') {
-    const endpoint = `${baseUrl}/models/${modelId}:streamGenerateContent?alt=sse&key=${apiKey}`;
+    const endpoint = `${baseUrl}/models/${modelId}:streamGenerateContent?alt=sse`;
 
     const geminiParts = [];
 
@@ -906,7 +949,10 @@ export async function streamChatCompletion(
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey || '',
+        },
         body: JSON.stringify(geminiBody),
       });
 
@@ -1278,10 +1324,13 @@ export async function nonStreamChatCompletion(
     ];
     
     const res = await fetch(
-      `${baseUrl}/models/${modelId}:generateContent?key=${apiKey}`,
+      `${baseUrl}/models/${modelId}:generateContent`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey || '',
+        },
         body: JSON.stringify({
           contents: geminiMessages,
           generationConfig: { temperature, maxOutputTokens: maxTokens },

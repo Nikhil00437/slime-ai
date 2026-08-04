@@ -2,7 +2,7 @@
  * Knowledge Graph — Unit tests for pure functions
  *
  * Tests cover layout algorithms, edge helpers, and constants.
- * Component/ref-based logic (KnowledgeGraph.tsx, Minimap.tsx,
+ * Component/ref-based logic (KnowledgeGraph.tsx,
  * useForceSimulation.ts) is not tested here — those need DOM.
  */
 

@@ -7,6 +7,7 @@ export { ToolProvider, useTools } from './ToolContext';
 export { LoopProvider, useLoop } from './LoopContext';
 export { RagProvider, useRag } from './RagContext';
 export { AnalyticsProvider, useAnalytics } from './AnalyticsContext';
+export { ReminderProvider, useReminders } from './ReminderContext';
 
 // Combined App Provider - wraps all contexts for easy setup
 import React from 'react';
@@ -18,6 +19,7 @@ import { ToolProvider } from './ToolContext';
 import { LoopProvider } from './LoopContext';
 import { RagProvider } from './RagContext';
 import { AnalyticsProvider } from './AnalyticsContext';
+import { ReminderProvider } from './ReminderContext';
 import { DEFAULT_PROVIDERS } from '../types';
 
 interface AppProviderProps {
@@ -34,7 +36,9 @@ export function AppProvider({ children }: AppProviderProps) {
               <LoopProvider>
                 <RagProvider>
                   <AnalyticsProvider>
-                    {children}
+                    <ReminderProvider>
+                      {children}
+                    </ReminderProvider>
                   </AnalyticsProvider>
                 </RagProvider>
               </LoopProvider>

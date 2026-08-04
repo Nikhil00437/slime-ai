@@ -19,6 +19,7 @@ import {
   getVaultBrowserInfo,
   getVaultName,
   getVaultStorageInfo,
+  vaultRegistryNames,
 } from './vault';
 
 describe('vault — initial state and getters', () => {
@@ -59,5 +60,32 @@ describe('vault — initial state and getters', () => {
     const info = getVaultBrowserInfo();
     expect(info).toBeDefined();
     expect(typeof info.browser).toBe('string');
+  });
+});
+
+describe('vaultRegistryNames — multi-vault registry dedupe', () => {
+  it('returns unique vault names in first-seen order', () => {
+    expect(vaultRegistryNames([
+      { key: 'Work', name: 'Work' },
+      { key: 'Personal', name: 'Personal' },
+    ])).toEqual(['Work', 'Personal']);
+  });
+
+  it('resolves the legacy `default` key to the handle name', () => {
+    expect(vaultRegistryNames([
+      { key: 'default', name: 'MyObsidianVault' },
+      { key: 'Personal', name: 'Personal' },
+    ])).toEqual(['MyObsidianVault', 'Personal']);
+  });
+
+  it('dedupes a `default` entry that duplicates a named entry', () => {
+    expect(vaultRegistryNames([
+      { key: 'default', name: 'Work' },
+      { key: 'Work', name: 'Work' },
+    ])).toEqual(['Work']);
+  });
+
+  it('returns an empty list for an empty registry', () => {
+    expect(vaultRegistryNames([])).toEqual([]);
   });
 });

@@ -27,10 +27,12 @@ import {
   Square,
   X,
   BookOpen,
+  Database,
 } from "lucide-react";
 import { useAppContext } from "../store/AppContext";
 import { useSettings } from "../store/SettingsContext";
 import { useRag } from "../store/RagContext";
+import { sanitizeForLLM, wrapScrapedContent } from "../api/sanitization";
 
 // CORS proxy helpers for WebScraper
 const CORS_PROXIES = [
@@ -690,16 +692,26 @@ async function searchFirecrawl(
 }
 
 /* ── Real Page Scraping via Crawl4AI API ── */
-async function scrapePageWithCrawl4AI(url: string, signal?: AbortSignal, apiUrl = "http://localhost:11235"): Promise<{ title: string; content: string }> {
+async function scrapePageWithCrawl4AI(
+  url: string,
+  signal?: AbortSignal,
+  apiUrl = "http://localhost:11235",
+  apiToken?: string
+): Promise<{ title: string; content: string }> {
   const controller = new AbortController();
   if (signal) {
     signal.addEventListener('abort', () => controller.abort());
   }
 
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiToken) {
+    headers['X-API-Token'] = apiToken;
+  }
+
   const baseUrl = apiUrl.replace(/\/$/, '');
   const response = await fetch(`${baseUrl}/scrape`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ urls: [url], delay: 0.5 }),
     signal: controller.signal,
   });
@@ -954,6 +966,12 @@ async function scrapePage(
     result = await scrapePageWithJina(url, signal, jinaApiKey);
   }
 
+  // Sanitize content against prompt injection before caching/returning
+  result = {
+    ...result,
+    content: sanitizeForLLM(result.content),
+  };
+
   // Store the successful result. We `await` so a slow IDB put
   // doesn't leak into the next call's cache.get.
   await cache.set(url, JSON.stringify(result), 'application/json');
@@ -1143,7 +1161,9 @@ function WebScraper() {
   // orchestrator lands in its own hook (see PLAN_2026.md PR6).
   const { sendMessage } = useAppContext();
   const { settings, pendingWebSearch, setPendingWebSearch } = useSettings();
-  const { importText } = useRag();
+  const { importText, ingestScrapesToRag } = useRag();
+  const [isIngestingScrapes, setIsIngestingScrapes] = useState(false);
+  const [ingestResult, setIngestResult] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ScraperTab>("scraper");
   
   // Scraper state
@@ -2182,7 +2202,35 @@ function WebScraper() {
 
             {/* Documents List */}
             <section className="space-y-3">
-              <h3 className="text-lg font-semibold text-white">Loaded Documents</h3>
+              <div className="flex items-center justify-between">
+                <h3 className="text-lg font-semibold text-white">Loaded Documents</h3>
+                <div className="flex items-center gap-2">
+                  {ingestResult && (
+                    <span className="text-xs text-emerald-400">{ingestResult}</span>
+                  )}
+                  <button
+                    onClick={async () => {
+                      setIsIngestingScrapes(true);
+                      setIngestResult(null);
+                      try {
+                        const count = await ingestScrapesToRag();
+                        setIngestResult(
+                          count > 0
+                            ? `Imported ${count} page${count === 1 ? '' : 's'}`
+                            : 'No new scrapes to import'
+                        );
+                      } finally {
+                        setIsIngestingScrapes(false);
+                      }
+                    }}
+                    disabled={isIngestingScrapes}
+                    className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium bg-violet-600/80 hover:bg-violet-500 text-white border border-violet-500 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Database size={14} />
+                    {isIngestingScrapes ? 'Importing…' : 'Ingest scrapes → RAG'}
+                  </button>
+                </div>
+              </div>
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {docs.map((d, i) => (
                   <div

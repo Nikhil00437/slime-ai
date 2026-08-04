@@ -47,11 +47,9 @@ export const AttachmentInput: React.FC<AttachmentInputProps> = ({
         url: '',
       };
 
-      if (attachment.type === 'image') {
-        attachment.url = await readFileAsDataURL(file);
-      } else {
-        attachment.url = URL.createObjectURL(file);
-      }
+      // Data URLs for every type: object URLs die on reload, so they
+      // can never survive a page refresh (see reload-persistence bug).
+      attachment.url = await readFileAsDataURL(file);
 
       newAttachments.push(attachment);
     }

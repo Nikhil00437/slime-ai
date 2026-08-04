@@ -13,6 +13,18 @@ import {
   LoopHistoryEntry,
 } from '../types';
 import { useConversations } from './ConversationContext';
+import { forkConversation } from '../api/conversation/fork';
+import {
+  enqueueMessage,
+  getPendingMessages,
+  removeMessage,
+  isNetworkError,
+} from '../api/offlineQueue';
+import {
+  buildCompareHistory,
+  createPendingCompare,
+  upsertCompareResponse,
+} from '../api/conversation/compare';
 import { useProviders } from './ProviderContext';
 import {
   detectOllamaModels,
@@ -45,6 +57,13 @@ import {
   sanitizePromptVariable,
   sanitizeForDisplay 
 } from '../api/sanitization';
+// ✅ Context Compacting imports
+import {
+  getModelContextWindow,
+  shouldCompactContext,
+  compactConversationContext,
+  compactOnModelSwitch,
+} from '../api/contextCompactor';
 // ✅ Day 3: Retry imports
 import { 
   getRequestTimeout,
@@ -100,8 +119,11 @@ import {
   type TurnEmitter,
 } from '../api/agent/runTurn';
 import { selectToolSet, buildToolHint } from '../api/agent/toolSelector';
+import { applyToolRules } from '../api/agent/toolFlow';
+import { routeModel } from '../api/agent/routeModel';
 import { useLoop } from './LoopContext';
 import { useTools } from './ToolContext';
+import { useRag } from './RagContext';
 
 interface VaultState {
   vaultConnected: boolean;
@@ -185,15 +207,17 @@ interface AppContextType extends AppState {
   duplicateConversation: (id: string) => void;
   renameConversation: (id: string, newTitle: string) => void;
   branchConversation: (messageId: string) => void;
+  compareMessageWithModel: (messageId: string, modelId: string) => Promise<void>;
   addToInputHistory: (content: string) => void;
   searchConversation: (query: string) => void;
   copyMessageToClipboard: (content: string) => Promise<void>;
   exportConversation: (id: string, format: 'markdown' | 'pdf') => Promise<void>;
-  addQuickPrompt: (name: string, content: string) => void;
-  removeQuickPrompt: (id: string) => void;
   toggleFavoriteModel: (modelId: string) => void;
   importData: (data: string) => Promise<void>;
   exportAllData: () => Promise<string>;
+  // Offline queue — messages parked when the network is down
+  pendingMessageCount: number;
+  flushPendingMessages: () => Promise<void>;
   // Tool management
   toolSettings: ToolSettingsState;
   toggleTool: (toolName: string) => void;
@@ -1121,89 +1145,20 @@ export const handleToolExecution = async (name: string, args: Record<string, any
     return executeBash(args.command, parseInt(args.timeout) * 1000 || 30000);
   }
 
+  // Sandboxed code execution (run_code tool) — runs in a Web Worker,
+  // never touches the main thread or the DOM.
+  if (name === 'run_code') {
+    if (typeof args.code !== 'string' || !args.code.trim()) {
+      return { error: 'run_code requires a non-empty "code" string argument' };
+    }
+    const { runSandboxedCode, createBrowserSandboxDeps } = await import('../api/sandbox/sandbox');
+    const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined;
+    return runSandboxedCode(args.code, { timeoutMs }, createBrowserSandboxDeps());
+  }
+
   // ── Cognee Knowledge Graph Tools ────────────────────────────────
   if (name.startsWith('cognee_')) {
     return handleCogneeTool(name, args);
-  }
-
-  // Helper to wrap browser tools with 10-second timeout
-  const TOOL_TIMEOUT = 10000;
-  async function withToolTimeout<T>(fn: () => Promise<T>): Promise<T> {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), TOOL_TIMEOUT);
-    try {
-      return await fn();
-    } catch (e: any) {
-      if (e?.name === 'AbortError') {
-        throw new Error(`Browser tool timed out after ${TOOL_TIMEOUT / 1000} seconds. Please answer based on your knowledge.`);
-      }
-      throw e;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  }
-
-  // Browser tool handlers (don't require vault) - wrapped with 10-second timeout
-  if (name === 'browser_navigate') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing', hint: 'Browser automation requires Node.js environment' };
-    }
-    return withToolTimeout(() => browser.navigate(args.url, args.session));
-  }
-  if (name === 'browser_scrape') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing', hint: 'Browser automation requires Node.js environment' };
-    }
-    return withToolTimeout(() => browser.scrape(args.selector, args.query, args.session));
-  }
-  if (name === 'browser_screenshot') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing', hint: 'Browser automation requires Node.js environment' };
-    }
-    return withToolTimeout(() => browser.screenshot(args.full_page || false, args.session));
-  }
-  if (name === 'browser_act') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing', hint: 'Browser automation requires Node.js environment' };
-    }
-    // Parse action from JSON string if provided, or build from individual params
-    let action: any;
-    if (args.action_json) {
-      action = typeof args.action_json === 'string' ? JSON.parse(args.action_json) : args.action_json;
-    } else {
-      action = { type: args.type, ...args };
-    }
-    return withToolTimeout(() => browser.act(action, args.session));
-  }
-  if (name === 'browser_get_cookies') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing' };
-    }
-    return browser.getCookies(args.session);
-  }
-  if (name === 'browser_set_cookies') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing' };
-    }
-    const cookies = typeof args.cookies === 'string' ? JSON.parse(args.cookies) : args.cookies;
-    return browser.setCookies(cookies, args.session);
-  }
-  if (name === 'browser_close') {
-    const browser = await import('../api/browser');
-    return browser.close(args.session);
-  }
-if (name === 'browser_history') {
-    const browser = await import('../api/browser');
-    if (!browser.isPlaywrightAvailable()) {
-      return { error: 'BROWSER_NOT_AVAILABLE', errorCode: 'playwright_missing' };
-    }
-    return browser.getHistory(args.session);
   }
 
   const handle = await restoreVaultHandle();
@@ -1323,6 +1278,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [inputHistoryIndex, setInputHistoryIndex] = useState(-1);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<string[]>([]);
+  const [pendingMessageCount, setPendingMessageCount] = useState(() => getPendingMessages().length);
 
   // Loop state and methods are owned by `LoopContext` (see
   // docs/adr/0001-focused-contexts.md). The legacy AppContext pulls
@@ -1358,11 +1314,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     thumbsUpTool,
     thumbsDownTool,
     toggleTool,
+    setToolRule,
+    toolRules,
     resetToolSettings,
     setToolApproval,
     setIsExecutingTool,
     mergeVaultToolLevels,
   } = useTools();
+  // Per-conversation RAG: retrieval happens at send time, so the
+  // injected context is fresh for the user's exact message.
+  const { retrieveKnowledgeBase } = useRag();
 
   const [pendingApproval, setPendingApproval] = useState<{
     toolCalls: Array<{ id: string; name: string; args: unknown }>;
@@ -1396,6 +1357,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [toolLevels, vault.vaultConnected]);
 
   const abortRef = useRef(false);
+  // Last turn error, captured by the emitter so `sendMessage` can
+  // decide whether to park the message in the offline queue.
+  const lastTurnErrorRef = useRef<string | null>(null);
 
   const refreshVaultState = useCallback(() => {
     setVault((prev) => ({
@@ -1568,9 +1532,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         loadConversationsFromVault().then((vaultConvs) => {
           if (vaultConvs.length > 0) {
             setConversations((prev) => {
-              const existingIds = new Set(prev.map((c) => c.id));
-              const newConvs = vaultConvs.filter((c) => !existingIds.has(c.id));
-              return [...newConvs, ...prev].sort((a, b) => b.updatedAt - a.updatedAt);
+              const byId = new Map(prev.map((c) => [c.id, c]));
+              // updatedAt sync guard: for overlapping ids keep the newer
+              // copy (memory vs vault), then prefer the vault copy on ties
+              // so external edits win.
+              for (const vc of vaultConvs) {
+                const existing = byId.get(vc.id);
+                if (!existing || vc.updatedAt >= existing.updatedAt) {
+                  byId.set(vc.id, vc);
+                }
+              }
+              return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
             });
           }
         });
@@ -1824,6 +1796,22 @@ const sendMessage = useCallback(
       // ✅ Day 1: Validation checks
       const targetConvId = conversationIdOverride ?? activeConversationId;
       if (!activeModel || !targetConvId) return;
+
+      // Auto routing: when the user picked "Auto (smart routing)", resolve
+      // the best model for this turn from the enabled providers' models.
+      let turnModel = activeModel;
+      if (activeModel.id === 'auto') {
+        const routed = routeModel({
+          prompt: content,
+          hasImage: attachments?.some((a) => a.type === 'image') ?? false,
+          candidates: providers.filter((p) => p.enabled).flatMap((p) => p.models ?? []),
+        });
+        if (!routed) {
+          setError('Auto routing found no enabled models. Enable a provider in Settings.');
+          return;
+        }
+        turnModel = routed;
+      }
       
       // Double-submit prevention
       const submitCheck = checkSubmitAllowed();
@@ -1833,16 +1821,16 @@ const sendMessage = useCallback(
       }
       
       // Input length validation
-      const lengthCheck = validateInputLength(content, activeModel.provider);
+      const lengthCheck = validateInputLength(content, turnModel.provider);
       if (!lengthCheck.valid) {
         setError(lengthCheck.error || 'Input too long');
         return;
       }
       
       // API key validation for cloud providers
-      const activeProvider = providers.find((p) => p.id === activeModel.provider);
+      const activeProvider = providers.find((p) => p.id === turnModel.provider);
       if (activeProvider?.apiKey) {
-        const keyCheck = validateApiKey(activeProvider.apiKey, activeModel.provider);
+        const keyCheck = validateApiKey(activeProvider.apiKey, turnModel.provider);
         if (!keyCheck.valid) {
           setError(keyCheck.error || 'Invalid API key');
           return;
@@ -1850,7 +1838,7 @@ const sendMessage = useCallback(
       }
       
       // Rate limiting check
-      const rateCheck = checkRateLimit(activeModel.provider);
+      const rateCheck = checkRateLimit(turnModel.provider);
       if (!rateCheck.allowed) {
         setError(`Rate limit exceeded. Retry in ${Math.ceil((rateCheck.retryAfter || 0)/1000)}s`);
         return;
@@ -1889,8 +1877,8 @@ const sendMessage = useCallback(
         id: generateId(),
         role: 'user',
         content: messageContent,
-        model: activeModel.id,
-        provider: activeModel.provider,
+        model: turnModel.id,
+        provider: turnModel.provider,
         timestamp: Date.now(),
         attachments: messageAttachments,
       };
@@ -1907,8 +1895,8 @@ const sendMessage = useCallback(
               messages: [userMessage],
               createdAt: Date.now(),
               updatedAt: Date.now(),
-              modelId: activeModel.id,
-              provider: activeModel.provider as any,
+              modelId: turnModel.id,
+              provider: turnModel.provider as any,
               isPinned: false,
             },
             ...prev,
@@ -1929,7 +1917,7 @@ const sendMessage = useCallback(
         );
       });
 
-      const currentProvider = providers.find((p) => p.id === activeModel.provider);
+      const currentProvider = providers.find((p) => p.id === turnModel.provider);
       if (!currentProvider) {
         setError('Provider not found');
         return;
@@ -1991,6 +1979,42 @@ const sendMessage = useCallback(
 
       // Extract and save user info from query
       const extractAndSaveUserInfo = async (query: string, response: string): Promise<void> => {
+        // ── Durable-memory pipeline (MemoryEntry store → chat context
+        //    via searchMemory). Runs first: it needs no Vault, and the
+        //    regex fallback captures "my name is …" even when the LLM
+        //    is unreachable (local providers without an API key).
+        try {
+          const [extract, storeApi, audit] = await Promise.all([
+            import('../api/memory/extract'),
+            import('../api/memory/store'),
+            import('../api/memory/audit'),
+          ]);
+          const store = storeApi.createMemoryStore('indexeddb');
+          const memProvider = providers.find((p) => p.id === turnModel.provider);
+          const llm = memProvider?.apiKey
+            ? async (prompt: string) => {
+                const { nonStreamChatCompletion } = await import('../api/providers');
+                return nonStreamChatCompletion(
+                  memProvider.id, memProvider.baseUrl, turnModel.id,
+                  [], prompt, 0.3, 800, memProvider.apiKey,
+                );
+              }
+            : async () => '';
+          const kv = {
+            get: (key: string) => { try { return localStorage.getItem(key); } catch { return null; } },
+            set: (key: string, value: string) => { try { localStorage.setItem(key, value); } catch { /* storage full */ } },
+          };
+          const generateId = () => `mem-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          const now = () => Date.now();
+          await extract.extractAndStore(
+            [{ role: 'user', content: query }, { role: 'assistant', content: response }],
+            { store, llm, generateId, now },
+          );
+          await audit.maybeAuditMemories({ store, llm, kv, generateId, now }).catch(() => {});
+        } catch (err) {
+          console.error('[Memory] Durable extraction failed:', err);
+        }
+
         // Use vault.vaultConnected from context instead of isVaultConnected()
         if (!vault.vaultConnected || !userMemory) {
           console.log('[Memory] Vault not connected or no userMemory');
@@ -2020,7 +2044,7 @@ Return a JSON array of ONLY new facts to add. If no new facts, return empty arra
 Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
 
         try {
-          const memProvider = providers.find(p => p.id === activeModel.provider);
+          const memProvider = providers.find(p => p.id === turnModel.provider);
           if (!memProvider?.apiKey) {
             console.log('[Memory] No API key for provider');
             return;
@@ -2037,7 +2061,7 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
                 ...(memProvider.id === 'openrouter' ? { 'HTTP-Referer': window.location.origin, 'X-Title': 'UnifiedLLM' } : {}),
               },
               body: JSON.stringify({
-                model: memProvider.id === 'openrouter' ? 'openai/gpt-4o-mini' : activeModel.id,
+                model: memProvider.id === 'openrouter' ? 'openai/gpt-4o-mini' : turnModel.id,
                 messages: [{ role: 'user', content: prompt }],
                 max_tokens: 500,
                 temperature: 0.3,
@@ -2052,14 +2076,14 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
                 'anthropic-version': '2023-06-01',
               },
               body: JSON.stringify({
-                model: activeModel.id,
+                model: turnModel.id,
                 messages: [{ role: 'user', content: prompt }],
                 max_tokens: 500,
                 temperature: 0.3,
               }),
             });
           } else if (memProvider.id === 'gemini') {
-            res = await fetch(`${memProvider.baseUrl}/models/${activeModel.id}:generateContent?key=${memProvider.apiKey}`, {
+            res = await fetch(`${memProvider.baseUrl}/models/${turnModel.id}:generateContent?key=${memProvider.apiKey}`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -2152,6 +2176,22 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
         // ✅ Day 2: Sanitize dynamic memory before adding to prompt
         const safeMemory = sanitizePromptVariable(memoryRecallContext);
         effectiveSystemPrompt += `\n\n[MEMORY CONTEXT]\n${safeMemory}`;
+      }
+
+      // Per-conversation RAG: when the conversation has an attached
+      // knowledge base, retrieve its top chunks for the user's message
+      // and inject them as context. Best-effort — a retrieval failure
+      // must never block the turn.
+      const ragKbId = currentConv?.ragKnowledgeBaseId;
+      if (ragKbId && userMessage?.content?.trim()) {
+        try {
+          const ragBlock = await retrieveKnowledgeBase(ragKbId, userMessage.content);
+          if (ragBlock) {
+            effectiveSystemPrompt += ragBlock;
+          }
+        } catch (err) {
+          console.warn('[RAG] Retrieval failed:', err);
+        }
       }
 
       // Filter tools by enabled settings
@@ -2431,7 +2471,29 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
         setIsLoading(false);
       };
 
-        const runCompletionLoop = async (currentMessages: ChatMessage[], loopCount = 0) => {
+  // Auto-compact conversation context when active model is switched to a model with a smaller context window
+  useEffect(() => {
+    if (!activeModel || !activeConversation || activeConversation.messages.length <= 4) return;
+    const newContextWindow = getModelContextWindow(
+      activeModel.id,
+      activeModel.provider,
+      activeModel.capabilities
+    );
+    const compactionResult = compactOnModelSwitch(
+      activeConversation.messages,
+      newContextWindow,
+      settings.maxTokens
+    );
+    if (compactionResult.wasCompacted) {
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === activeConversation.id ? { ...c, messages: compactionResult.compactedMessages } : c
+        )
+      );
+    }
+  }, [activeModel?.id, activeModel?.provider, activeConversation?.id]);
+
+  const runCompletionLoop = async (currentMessages: ChatMessage[], loopCount = 0, turnModel: ModelInfo = activeModel) => {
         if (abortRef.current) {
           setIsLoading(false);
           return;
@@ -2469,8 +2531,8 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
                         {
                           ...message,
                           role: 'assistant' as const,
-                          model: activeModel.id,
-                          provider: activeModel.provider,
+                          model: turnModel.id,
+                          provider: turnModel.provider,
                           timestamp: message.assistantSidebar ? Date.now() : Date.now(),
                         } satisfies ChatMessage,
                       ],
@@ -2543,7 +2605,10 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
             // orchestrator only needs the boolean.
             setIsExecutingTool(names !== null);
           },
-          setError: (message) => setError(message),
+          setError: (message) => {
+            lastTurnErrorRef.current = message;
+            setError(message);
+          },
           setStatusText: (text) => setError(text),
           requestToolApproval: (input) =>
             new Promise((resolve) => {
@@ -2597,12 +2662,32 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
           );
         };
 
+        // Automatic Context Window Compaction: Check if currentMessages exceed model context limit
+        const maxContextWindow = getModelContextWindow(
+          turnModel.id,
+          turnModel.provider,
+          turnModel.capabilities
+        );
+        if (shouldCompactContext(currentMessages, maxContextWindow, settings.maxTokens)) {
+          const compactionResult = compactConversationContext(
+            currentMessages,
+            maxContextWindow,
+            settings.maxTokens
+          );
+          if (compactionResult.wasCompacted) {
+            currentMessages = compactionResult.compactedMessages;
+            setConversations((prev) =>
+              prev.map((c) => (c.id === targetConvId ? { ...c, messages: currentMessages } : c))
+            );
+          }
+        }
+
         await runTurn(
           {
             conversationId: targetConvId,
             assistantMessageId: loopAssistantMessageId,
-            modelId: activeModel.id,
-            modelProvider: activeModel.provider,
+            modelId: turnModel.id,
+            modelProvider: turnModel.provider,
             baseUrl: currentProvider.baseUrl,
             apiKey: currentProvider.apiKey || '',
             messages: currentMessages,
@@ -2630,9 +2715,10 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
             },
             emitter,
             generateId,
-            // Tool Flow: pass the global TOOL_SETTINGS so the
-            // orchestrator can read `requiresApproval` for each tool.
-            toolSettings: TOOL_SETTINGS,
+            // Tool Flow: pass TOOL_SETTINGS merged with the user's
+            // per-tool approval rules (Settings → Tools). `rule` always
+            // beats the static `requiresApproval` flag.
+            toolSettings: applyToolRules(TOOL_SETTINGS, toolRules),
             // Tool Leveling: bridge the orchestrator's two-arg
             // (name, success) signature to the legacy three-arg
             // recordToolCall that owns the React state.
@@ -2645,7 +2731,23 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
       if (isCompareMode && compareModels.length >= 2) {
         await runCompareModeCompletion(initialContextMessages);
       } else {
-        await runCompletionLoop(initialContextMessages);
+        lastTurnErrorRef.current = null;
+        await runCompletionLoop(initialContextMessages, 0, turnModel);
+        // Offline queue: if the turn died on a network error, park the
+        // user message so it is re-sent when the connection returns.
+        const turnError = lastTurnErrorRef.current;
+        if (turnError && isNetworkError(turnError)) {
+          enqueueMessage({
+            id: userMessage.id,
+            conversationId: targetConvId,
+            content: messageContent,
+            attachments: messageAttachments,
+            personalityId,
+            timestamp: userMessage.timestamp,
+          });
+          setPendingMessageCount(getPendingMessages().length);
+          setError('Offline — message queued. It will send when you reconnect.');
+        }
       }
     },
     [activeModel, activeConversationId, conversations, providers, settings, vault, userMemory, isCompareMode, compareModels]
@@ -2968,6 +3070,33 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
     await sendMessage(userMessage.content, userMessage.attachments as any);
   }, [activeConversationId, sendMessage]);
 
+  // Offline queue — flush parked messages when the network returns.
+  // `sendMessage` is stable (useCallback), so this effect binds once.
+  const flushPendingMessages = useCallback(async () => {
+    const pending = getPendingMessages();
+    if (pending.length === 0) return;
+    for (const msg of pending) {
+      try {
+        await sendMessage(msg.content, msg.attachments, msg.personalityId, msg.conversationId);
+        removeMessage(msg.id);
+      } catch {
+        // Keep the message parked; the next flush (or manual retry)
+        // will pick it up again.
+      }
+    }
+    setPendingMessageCount(getPendingMessages().length);
+  }, [sendMessage]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      if (navigator.onLine) {
+        void flushPendingMessages();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [flushPendingMessages]);
+
   const togglePinConversation = useCallback((id: string) => {
     setConversations(prev => prev.map(c => {
       if (c.id !== id) return c;
@@ -3010,26 +3139,122 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
   const branchConversation = useCallback((messageId: string) => {
     const conv = activeConversation;
     if (!conv) return;
-    
-    const messageIndex = conv.messages.findIndex(m => m.id === messageId);
-    if (messageIndex === -1) return;
-    
     const newId = generateId();
-    const branchMessages = conv.messages.slice(0, messageIndex + 1);
-    
-    const newConv: Conversation = {
-      id: newId,
-      title: `${conv.title} (branch)`,
-      messages: branchMessages,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      modelId: conv.modelId,
-      provider: conv.provider,
-    };
-    
-    setConversations(prev => [newConv, ...prev]);
+    const branchNumber =
+      conversations.filter(c => c.parentId === conv.id).length + 1;
+    const branched = forkConversation(conv, messageId, { newId, branchNumber });
+    if (!branched) return;
+    setConversations(prev => [branched, ...prev]);
     setActiveConversationId(newId);
   }, [activeConversationId, conversations]);
+
+  /**
+   * Re-answer a past assistant message's question with a different
+   * model, streaming the challenger's response into the message's
+   * `compareResponses` for the Arena renderer. Pure slicing/merging
+   * lives in src/api/conversation/compare.ts.
+   */
+  const compareMessageWithModel = useCallback(
+    async (messageId: string, modelId: string) => {
+      const conv = activeConversation;
+      if (!conv) return;
+      const target = conv.messages.find(m => m.id === messageId);
+      if (!target || target.role !== 'assistant') return;
+
+      const slice = buildCompareHistory(conv.messages, messageId);
+      if (!slice) return;
+
+      let providerInfo: Provider | null = null;
+      for (const p of providers) {
+        if (p.models.some(m => m.id === modelId)) {
+          providerInfo = p;
+          break;
+        }
+      }
+      if (!providerInfo) return;
+
+      // One active challenger per message-model pair.
+      if (target.compareResponses?.[modelId]?.isStreaming) return;
+
+      const startTime = Date.now();
+      let accumulated = '';
+
+      const patch = (updates: Partial<import('../types').ModelResponse>) =>
+        setConversations(prev =>
+          prev.map(c =>
+            c.id === conv.id
+              ? {
+                  ...c,
+                  messages: c.messages.map(m =>
+                    m.id === messageId
+                      ? upsertCompareResponse(m, modelId, updates)
+                      : m
+                  ),
+                }
+              : c
+          )
+        );
+
+      patch(createPendingCompare(modelId, providerInfo.id));
+
+      try {
+        const history: ChatMessage[] = slice.history.map((m) => ({
+          id: m.id,
+          role: m.role as ChatMessage['role'],
+          content: m.content,
+          model: modelId,
+          provider: providerInfo!.id,
+          timestamp: Date.now(),
+        }));
+        await streamChatCompletion(
+          providerInfo.id,
+          providerInfo.baseUrl,
+          modelId,
+          history,
+          DEFAULT_CORE_SYSTEM_PROMPT,
+          settings.temperature,
+          settings.maxTokens,
+          providerInfo.apiKey,
+          {
+            onChunk: (text: string) => {
+              accumulated += text;
+              const responseTime = Date.now() - startTime;
+              patch({
+                content: accumulated,
+                isStreaming: true,
+                responseTime,
+                tokensPerSec:
+                  responseTime > 0
+                    ? Math.round((accumulated.length / 4) / (responseTime / 1000))
+                    : 0,
+              });
+            },
+            onToolCalls: () => {},
+            onError: (error: string) => {
+              patch({ isStreaming: false, error });
+            },
+            onComplete: async (usage?: { inputTokens: number; outputTokens: number; totalTokens: number }) => {
+              const responseTime = Date.now() - startTime;
+              patch({
+                content: accumulated,
+                isStreaming: false,
+                responseTime,
+                tokensPerSec: usage?.outputTokens
+                  ? Math.round(usage.outputTokens / (responseTime / 1000))
+                  : 0,
+              });
+            },
+          },
+        );
+      } catch (err) {
+        patch({
+          isStreaming: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [activeConversationId, conversations, providers, settings],
+  );
 
   const searchConversation = useCallback((query: string) => {
     const currentConversation = conversations.find(c => c.id === activeConversationId);
@@ -3093,26 +3318,6 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
       }
     }
   }, [conversations]);
-
-  const addQuickPrompt = useCallback((name: string, content: string) => {
-    const newPrompt = {
-      id: generateId(),
-      name,
-      content,
-      createdAt: Date.now(),
-    };
-    setSettings(prev => ({
-      ...prev,
-      quickPrompts: [...prev.quickPrompts, newPrompt],
-    }));
-  }, []);
-
-  const removeQuickPrompt = useCallback((id: string) => {
-    setSettings(prev => ({
-      ...prev,
-      quickPrompts: prev.quickPrompts.filter(p => p.id !== id),
-    }));
-  }, []);
 
   const toggleFavoriteModel = useCallback((modelId: string) => {
     setSettings(prev => {
@@ -3268,15 +3473,16 @@ Respond with ONLY valid JSON array. Example format: ["fact 1", "fact 2"]`;
         duplicateConversation,
         renameConversation,
         branchConversation,
+        compareMessageWithModel,
         addToInputHistory,
         searchConversation,
         copyMessageToClipboard,
         exportConversation,
-        addQuickPrompt,
-        removeQuickPrompt,
         toggleFavoriteModel,
         importData,
         exportAllData,
+        pendingMessageCount,
+        flushPendingMessages,
         // Tool management
         toolSettings,
         toggleTool,

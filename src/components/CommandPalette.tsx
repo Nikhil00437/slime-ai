@@ -39,7 +39,7 @@ interface CommandPaletteProps {
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose, onOpenWebScraper }) => {
   // Focused contexts (ADR-0001): no more `useAppContext` here.
-  const { createConversation } = useConversations();
+  const { setActiveConversation } = useConversations();
   const { providers, setActiveModel } = useProviders();
   const { setShowSettings } = useSettings();
 
@@ -60,7 +60,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose,
       shortcut: 'Ctrl+N',
       category: 'action',
       action: () => {
-        createConversation();
+        setActiveConversation(null);
         onClose();
       },
       keywords: ['new', 'create', 'chat', 'conversation', 'session', '/new'],

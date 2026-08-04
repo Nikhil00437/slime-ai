@@ -12,7 +12,6 @@ import { Search, X } from 'lucide-react';
 import type { KnowledgeGraphProps, PhysicsNode, ViewportState, ContextMenuState, LayoutType } from './types';
 import { PHYSICS, THEME, NODE_SIZES, getEdgeLabel, getEdgeStyle, ANIMATION } from './constants';
 import { useForceSimulation } from './useForceSimulation';
-import { Minimap } from './Minimap';
 
 // ─── Public imperative API ─────────────────────────────────────────────────
 
@@ -761,15 +760,6 @@ const KnowledgeGraph = forwardRef<KnowledgeGraphHandle, KnowledgeGraphProps>(
             {multiSelectedIds.size} selected · <kbd className="text-dark-400">Del</kbd> to delete
           </div>
         )}
-
-        {/* ── Minimap ── */}
-        <Minimap
-          nodes={nodesWithSizes}
-          edges={edges}
-          positions={sim.positions}
-          viewport={viewport}
-          onViewportChange={setViewport}
-        />
 
         {/* ── Styles ── */}
         <style>{`

@@ -10,6 +10,7 @@ duckduckgo-search
 # API server
 fastapi
 uvicorn
+slowapi
 
 # Optional: for advanced features
 # crawl4ai[torch]    # For PyTorch-based features

@@ -21,7 +21,7 @@ import {
   type BlockState,
 } from './blockStateMachine';
 import {
-  decideToolFlowBatch,
+  decideToolFlow,
   getToolsRequiringApproval,
   type ToolFlowDecision,
 } from './toolFlow';
@@ -228,12 +228,45 @@ export async function runTurn(
   const accumulatedToolCalls: Map<number, { id: string; name: string; arguments: string }> = new Map();
   let detectedCodeBlocks: { id: string; language: string; code: string }[] = [];
 
-  // 2. Stream the LLM response, with retry. Each attempt shares the
-  //    same closure state, so retried turns resume cleanly.
+  // 2. Stream the LLM response, with retry (up to 5 tries). Each attempt shares
+  //    or resets closure state as appropriate so retried turns resume cleanly.
   const retryConfig = deps.retry.getRetryConfig(input.modelProvider);
+  const maxRetries = Math.max(retryConfig.maxRetries ?? 4, 4);
   let lastError = '';
 
-  for (let attempt = 0; attempt <= retryConfig.maxRetries; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (input.signal.aborted) break;
+
+    lastError = '';
+    let attemptFailed = false;
+
+    // Reset stream closure state for a fresh attempt if retrying
+    if (attempt > 0) {
+      assistantResponseContent = '';
+      accumulatedToolCalls.clear();
+      detectedCodeBlocks = [];
+
+      const retryDelay = deps.retry.calculateRetryDelay(retryConfig, attempt - 1);
+      const statusNotice = `[Attempt ${attempt + 1}/${maxRetries + 1}] Stream timed out or stalled (10s limit). Retrying in ${(retryDelay / 1000).toFixed(1)}s...`;
+
+      blockState = reduceBlockState(blockState, {
+        type: 'thinking-update',
+        content: `> ${statusNotice}\n`,
+        isStreaming: true,
+      });
+
+      deps.emitter.patchAssistantMessage({
+        content: `*${statusNotice}*`,
+        assistantSidebar: blockState,
+        isStreaming: true,
+      });
+
+      if (retryDelay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelay));
+      }
+      if (input.signal.aborted) break;
+    }
+
     try {
       await deps.streamChat({
         provider: input.modelProvider,
@@ -255,8 +288,6 @@ export async function runTurn(
               code: b.code,
             }));
             // Reduce the Block State Machine with the latest signals.
-            // Guard `parsed.thinking` to only record a thinking block
-            // once it has content.
             if (parsed.thinking) {
               blockState = reduceBlockState(blockState, {
                 type: 'thinking-update',
@@ -376,46 +407,47 @@ export async function runTurn(
               if (lastUserMessage && deps.memory.shouldExtractMemory(lastUserMessage.content)) {
                 deps.memory
                   .extractAndSaveUserInfo(lastUserMessage.content, parsed.content)
-                  .catch(() => {
-                    // best-effort, swallow errors here so they don't
-                    // surface as unhandled rejections
-                  });
+                  .catch(() => {});
               }
             }
           },
           onError: (err) => {
             lastError = err;
+            attemptFailed = true;
           },
         },
         imageAttachments: input.imageAttachments,
         nativeTools: input.nativeTools,
       });
-      // Success — break out of retry loop.
-      lastError = '';
-      break;
+
+      if (!attemptFailed && !lastError) {
+        // Success — break out of retry loop.
+        break;
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       lastError = message;
-      const isRetryable = deps.retry.isRetryableError(message, retryConfig);
-      if (attempt < retryConfig.maxRetries && isRetryable) {
-        const delay = deps.retry.calculateRetryDelay(retryConfig, attempt);
-        deps.emitter.setStatusText(`Retrying (${attempt + 1}/${retryConfig.maxRetries}) after ${delay}ms...`);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        continue;
+      attemptFailed = true;
+    }
+
+    if (attemptFailed && lastError) {
+      const isRetryable = deps.retry.isRetryableError(lastError, retryConfig);
+      if (!isRetryable || attempt >= maxRetries) {
+        deps.emitter.setError(lastError);
+        deps.emitter.setLoading(false);
+        return { finished: false, loopCount: input.loopCount };
       }
-      // Non-retryable or out of retries.
-      deps.emitter.setError(message);
-      deps.emitter.setLoading(false);
-      return { finished: false, loopCount: input.loopCount };
     }
   }
 
-  if (lastError && !lastError.toLowerCase().includes('retrying')) {
+  if (lastError && !assistantResponseContent) {
     deps.emitter.patchAssistantMessage({
+      content: `⚠️ Stream request failed after retries (10s inactivity limit). Error: ${lastError}`,
       isStreaming: false,
     });
     deps.emitter.setError(lastError);
     deps.emitter.setLoading(false);
+    return { finished: false, loopCount: input.loopCount };
   }
 
   return { finished: true, loopCount: input.loopCount };
@@ -434,20 +466,33 @@ async function executeToolCallsAndRecurse(
   accumulatedToolCalls: Map<number, { id: string; name: string; arguments: string }>,
   blockState: BlockState,
 ): Promise<void> {
-  // Tool Flow: consult `decideToolFlow` to see whether the user must
-  // approve any tool call. If so, pause the turn and ask. Tools the
-  // user denies are recorded as "denied" tool results so the model can
+  // Tool Flow: consult `decideToolFlow` for every call. Tools the user
+  // blocked with a `deny` rule never run and never prompt (policy).
+  // Tools needing approval pause the turn and ask. Tools the user
+  // denies are recorded as "denied" tool results so the model can
   // see what happened, and are NOT counted toward tool leveling.
   const toolNames = parsedToolCalls.map((tc) => tc.function.name);
-  const flowDecision: ToolFlowDecision = decideToolFlowBatch(
-    toolNames,
-    deps.toolSettings,
+  const decisions = new Map(
+    toolNames.map((name) => [name, decideToolFlow(name, deps.toolSettings)]),
   );
+  const policyBlockedNames = new Set(
+    parsedToolCalls
+      .filter((tc) => decisions.get(tc.function.name)?.kind === 'denied')
+      .map((tc) => tc.function.name),
+  );
+  const approvalCalls: ToolCall[] = parsedToolCalls.filter(
+    (tc) => decisions.get(tc.function.name)?.kind === 'needs-approval',
+  );
+  const approvalCallNames = new Set(approvalCalls.map((tc) => tc.function.name));
 
   let approvedToolCalls: ToolCall[] = parsedToolCalls;
-  if (flowDecision.kind === 'needs-approval' && !input.signal.aborted) {
+  if (approvalCalls.length > 0 && !input.signal.aborted) {
+    const firstReason =
+      decisions.get(approvalCalls[0]!.function.name)?.kind === 'needs-approval'
+        ? (decisions.get(approvalCalls[0]!.function.name) as { reason: string }).reason
+        : undefined;
     const { approvedTools } = await deps.emitter.requestToolApproval({
-      toolCalls: parsedToolCalls.map((tc) => {
+      toolCalls: approvalCalls.map((tc) => {
         let parsedArgs: unknown = {};
         try {
           parsedArgs = JSON.parse(tc.function.arguments || '{}');
@@ -456,13 +501,20 @@ async function executeToolCallsAndRecurse(
         }
         return { id: tc.id, name: tc.function.name, args: parsedArgs };
       }),
-      reason: flowDecision.reason,
+      reason: firstReason,
     });
     const approvedSet = new Set(approvedTools);
-    approvedToolCalls = parsedToolCalls.filter((tc) => approvedSet.has(tc.function.name));
+    // Calls not in the approval group (rule `allow`, no flag) always run.
+    approvedToolCalls = parsedToolCalls.filter(
+      (tc) => !approvalCallNames.has(tc.function.name) || approvedSet.has(tc.function.name),
+    );
   }
 
-  // Tools the user did NOT approve become "denied" tool results. This
+  // Policy-denied tools are removed from the approved set no matter
+  // what — a `deny` rule is not a prompt, it is a block.
+  approvedToolCalls = approvedToolCalls.filter((tc) => !policyBlockedNames.has(tc.function.name));
+
+  // Tools that did NOT get approval become "denied" tool results. This
   // keeps the LLM in the loop (it sees what it asked for and what was
   // blocked) without the side effect of executing them.
   const approvedSetFinal = new Set(approvedToolCalls.map((tc) => tc.function.name));
@@ -471,7 +523,9 @@ async function executeToolCallsAndRecurse(
     .map((tc) => ({
       id: deps.generateId(),
       role: 'tool' as const,
-      content: `[denied by user] ${tc.function.name} requires user approval and was not executed.`,
+      content: policyBlockedNames.has(tc.function.name)
+        ? `[denied by policy] ${tc.function.name} is blocked by your tool rules and was not executed.`
+        : `[denied by user] ${tc.function.name} requires user approval and was not executed.`,
       model: input.modelId,
       provider: input.modelProvider,
       timestamp: Date.now(),

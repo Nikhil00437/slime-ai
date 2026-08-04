@@ -514,6 +514,52 @@ describe('runTurn — tool approval flow', () => {
   });
 });
 
+describe('runTurn — policy-denied tools', () => {
+  it('blocks a tool with rule "deny" without prompting, executing, or leveling', async () => {
+    const stream = makeFakeStream({
+      chunks: ['ok'],
+      toolCallDeltas: [
+        { index: 0, id: 'tc-1', function: { name: 'web_search', arguments: '{}' } },
+      ],
+    });
+    const stream2 = makeFakeStream({ chunks: ['fine'] });
+    const calls: StreamChatFn[] = [stream.fn, stream2.fn];
+    const streamChat: StreamChatFn = (args) => calls.shift()!(args);
+    const emitter = makeRecorder();
+    emitter.requestToolApproval = vi.fn(async () => ({ approvedTools: [] }));
+    const executeTool = vi.fn();
+    const recordLeveling = vi.fn();
+
+    const settings = {
+      web_search: { enabled: true, requiresVault: false, description: 'Web search', category: 'web' as const, rule: 'deny' as const },
+    };
+
+    const deps: RunTurnDeps = {
+      streamChat,
+      executeTool,
+      retry: { getRetryConfig: () => baseRetry, isRetryableError: () => false, calculateRetryDelay: () => 0 },
+      emitter,
+      generateId: idGen,
+      memory: noopMemory,
+      recordLeveling,
+      toolSettings: settings,
+    };
+
+    const result = await runTurn(baseInput, deps);
+
+    expect(result.finished).toBe(true);
+    expect(emitter.requestToolApproval).not.toHaveBeenCalled();
+    expect(executeTool).not.toHaveBeenCalled();
+    expect(recordLeveling).not.toHaveBeenCalled();
+
+    const resultAppend = emitter.events.find((e) => e.kind === 'appendToolResult');
+    expect(resultAppend).toBeDefined();
+    const results = (resultAppend!.payload as ToolResultMessage[]);
+    expect(results).toHaveLength(1);
+    expect(results[0]?.content).toContain('[denied by policy]');
+  });
+});
+
 describe('runTurn — tool leveling', () => {
   it('records a successful tool call after execution', async () => {
     const stream = makeFakeStream({
