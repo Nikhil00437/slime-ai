@@ -1,0 +1,38 @@
+name: Automated Security Scan
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  security-audit:
+    name: Dependency & Code Security Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: npm Audit (High & Critical)
+        run: npm audit --audit-level=high
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pip-audit & Bandit
+        run: pip install pip-audit bandit
+
+      - name: Python Dependency Audit
+        run: pip-audit -r scraper/requirements.txt --strict
+
+      - name: Python Bandit Code Scan
+        run: bandit -r scraper/ --severity-level high
