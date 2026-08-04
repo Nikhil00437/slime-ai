@@ -5,6 +5,7 @@ import { promises as fs } from 'fs';
 import { IPC } from './lib/ipcChannels';
 import { VaultStore } from './lib/vaultStore';
 import { runChat, type ChatRequest } from './lib/chatService';
+import { startScraperSidecar, stopScraperSidecar, getScraperStatus } from './lib/scraperSidecar';
 import type { Conversation } from '../src/types';
 
 // `providers.ts` references `window.location.origin` for the OpenRouter
@@ -164,20 +165,41 @@ function registerIpc(): void {
   ipcMain.on(IPC.CHAT_CANCEL, (_e: IpcMainInvokeEvent, id: number) => {
     activeChats.set(id, false);
   });
+
+  ipcMain.handle(IPC.SCRAPER_STATUS, async () => {
+    return getScraperStatus();
+  });
+
+  ipcMain.handle(IPC.SCRAPER_RESTART, async () => {
+    stopScraperSidecar();
+    const projectRoot = join(__dirname, '..', '..');
+    return startScraperSidecar(projectRoot);
+  });
 }
 
 // Ensure the vault directory exists on first launch.
 fs.mkdir(vaultDir(), { recursive: true }).catch(() => undefined);
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   registerIpc();
   createWindow();
+
+  // Start scraper sidecar process in background
+  const projectRoot = join(__dirname, '..', '..');
+  startScraperSidecar(projectRoot).catch((err) => {
+    console.warn('[Main] Error launching scraper sidecar:', err);
+  });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
+app.on('before-quit', () => {
+  stopScraperSidecar();
+});
+
 app.on('window-all-closed', () => {
+  stopScraperSidecar();
   if (process.platform !== 'darwin') app.quit();
 });

@@ -24,6 +24,9 @@ export const IPC = {
   CHAT_DONE: 'chat:done',
   CHAT_ERROR: 'chat:error',
   CHAT_CANCEL: 'chat:cancel',
+  // Scraper Sidecar
+  SCRAPER_STATUS: 'scraper:status',
+  SCRAPER_RESTART: 'scraper:restart',
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];

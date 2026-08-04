@@ -37,6 +37,12 @@ const api = {
   sendChat: (req: ChatRequest): void => ipcRenderer.send(IPC.CHAT_SEND, req),
   cancelChat: (id: number): void => ipcRenderer.send(IPC.CHAT_CANCEL, id),
 
+  // Scraper sidecar
+  scraperStatus: (): Promise<{ running: boolean; port: number; pid?: number; error?: string }> =>
+    ipcRenderer.invoke(IPC.SCRAPER_STATUS),
+  restartScraper: (): Promise<{ running: boolean; port: number; pid?: number; error?: string }> =>
+    ipcRenderer.invoke(IPC.SCRAPER_RESTART),
+
   // App menu events
   onNewChat: (cb: () => void): void => {
     ipcRenderer.on('menu:new-chat', cb);

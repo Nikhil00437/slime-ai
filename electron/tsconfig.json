@@ -17,6 +17,7 @@
     "**/*.ts",
     "../src/api/providers.ts",
     "../src/api/retry.ts",
+    "../src/api/conversation/serializer.ts",
     "../src/types.ts"
   ],
   "exclude": ["out", "node_modules", "renderer.js"]
