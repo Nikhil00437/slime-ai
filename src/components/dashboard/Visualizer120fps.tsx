@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { BarChart3 } from 'lucide-react';
 import { TimeSeriesPoint } from '../../lib/analyticsStore';
 
 // Colors for visualizer graphs
@@ -252,7 +253,7 @@ export const DonutBreakdown: React.FC<DonutBreakdownProps> = ({
     return (
       <div className="flex flex-col items-center justify-center h-48 text-dark-400 text-sm">
         <div className="w-12 h-12 rounded-full bg-dark-800 flex items-center justify-center mb-2 text-dark-500">
-          📊
+          <BarChart3 size={20} aria-hidden="true" />
         </div>
         No token distribution data available
       </div>

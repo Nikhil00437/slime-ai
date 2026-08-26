@@ -1,16 +1,27 @@
 import React, { createContext, useContext, useState, useCallback } from 'react';
-import { ToolLevel, ToolRule, TOOL_SETTINGS } from '../types';
+import { ToolLevel, ToolRule, TOOL_SETTINGS, ToolExecutionSettings, DEFAULT_TOOL_SETTINGS } from '../types';
+import { recordSlimeEvent } from '../utils/slimeProgress';
 import {
   createToolLevel,
   updateToolLevelAfterCall,
   updateToolLevelAfterThumb,
 } from '../api/toolLeveling';
+import {
+  handleToolExecution,
+  executeToolWithSettings,
+  cancelToolExecution,
+  executeToolsParallel,
+  TOOL_DEFINITIONS,
+  AVAILABLE_TOOLS,
+  getEnabledTools,
+  ToolDispatcherSeams,
+} from '../api/tools/toolDispatcher';
 
-interface ToolSettingsState {
+export interface ToolSettingsState {
   enabledTools: Record<string, boolean>;
 }
 
-interface ToolLevelsState {
+export interface ToolLevelsState {
   levels: Record<string, ToolLevel>;
 }
 
@@ -31,11 +42,17 @@ export interface ToolContextType {
   setToolApproval: (toolName: string, state: 'pending' | 'approved' | 'denied') => void;
   setIsExecutingTool: (executing: boolean) => void;
   mergeVaultToolLevels: (vaultLevels: Record<string, ToolLevel>) => void;
+
+  // Execution dispatchers
+  executeTool: (name: string, args: Record<string, any>, onStream?: (chunk: string) => void, seams?: ToolDispatcherSeams) => Promise<any>;
+  executeToolWithSettings: typeof executeToolWithSettings;
+  cancelToolExecution: typeof cancelToolExecution;
+  executeToolsParallel: typeof executeToolsParallel;
 }
 
 const ToolContext = createContext<ToolContextType | null>(null);
 
-const DEFAULT_TOOL_SETTINGS: ToolSettingsState = {
+const DEFAULT_TOOL_SETTINGS_STATE: ToolSettingsState = {
   enabledTools: Object.keys(TOOL_SETTINGS).reduce((acc, key) => {
     acc[key] = TOOL_SETTINGS[key as keyof typeof TOOL_SETTINGS]?.enabled ?? true;
     return acc;
@@ -47,8 +64,6 @@ const DEFAULT_TOOL_LEVELS: ToolLevelsState = {
 };
 
 export function ToolProvider({ children }: { children: React.ReactNode }) {
-  // Initialize tool settings from localStorage (was previously done
-  // in the legacy AppContext). Keys mirror the legacy 'mm_*' shape.
   const [toolSettings, setToolSettings] = useState<ToolSettingsState>(() => {
     try {
       const saved = localStorage.getItem('mm_tool_settings');
@@ -56,8 +71,9 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // fall through to default
     }
-    return DEFAULT_TOOL_SETTINGS;
+    return DEFAULT_TOOL_SETTINGS_STATE;
   });
+
   const [toolLevels, setToolLevels] = useState<ToolLevelsState>(() => {
     try {
       const saved = localStorage.getItem('mm_tool_levels');
@@ -67,8 +83,7 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
     }
     return DEFAULT_TOOL_LEVELS;
   });
-  // Per-tool approval rules (`ask` | `allow` | `deny`). Consumed by the
-  // Agent Orchestrator via `applyToolRules` in the AppContext adapter.
+
   const [toolRules, setToolRules] = useState<Record<string, ToolRule>>(() => {
     try {
       const saved = localStorage.getItem('mm_tool_rules');
@@ -78,13 +93,11 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
     }
     return {};
   });
+
   const [isExecutingTool, setIsExecutingTool] = useState(false);
   const [activeTools] = useState<string[]>([]);
   const [toolApprovalState, setToolApprovalState] = useState<Record<string, 'pending' | 'approved' | 'denied'>>({});
 
-  // Persist tool settings/levels to localStorage so the focused
-  // context is a drop-in replacement for the legacy AppContext's
-  // per-field localStorage writes.
   React.useEffect(() => {
     try {
       localStorage.setItem('mm_tool_settings', JSON.stringify(toolSettings));
@@ -92,6 +105,7 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
       // storage may be full or unavailable; ignore
     }
   }, [toolSettings]);
+
   React.useEffect(() => {
     try {
       localStorage.setItem('mm_tool_levels', JSON.stringify(toolLevels));
@@ -99,6 +113,7 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
       // storage may be full or unavailable; ignore
     }
   }, [toolLevels]);
+
   React.useEffect(() => {
     try {
       localStorage.setItem('mm_tool_rules', JSON.stringify(toolRules));
@@ -108,26 +123,29 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
   }, [toolRules]);
 
   const toggleTool = useCallback((toolName: string) => {
-    setToolSettings(prev => ({
+    setToolSettings((prev) => ({
       ...prev,
       enabledTools: { ...prev.enabledTools, [toolName]: !prev.enabledTools[toolName] },
     }));
   }, []);
 
   const setToolRule = useCallback((toolName: string, rule: ToolRule) => {
-    setToolRules(prev => ({ ...prev, [toolName]: rule }));
+    setToolRules((prev) => ({ ...prev, [toolName]: rule }));
   }, []);
 
   const resetToolSettings = useCallback(() => {
-    setToolSettings(DEFAULT_TOOL_SETTINGS);
+    setToolSettings(DEFAULT_TOOL_SETTINGS_STATE);
   }, []);
 
-  const getToolLevel = useCallback((toolId: string): ToolLevel => {
-    return toolLevels.levels[toolId] || createToolLevel(toolId);
-  }, [toolLevels]);
+  const getToolLevel = useCallback(
+    (toolId: string): ToolLevel => {
+      return toolLevels.levels[toolId] || createToolLevel(toolId);
+    },
+    [toolLevels]
+  );
 
   const recordToolCall = useCallback((toolId: string, success: boolean, durationMs: number) => {
-    setToolLevels(prev => {
+    setToolLevels((prev) => {
       const current = prev.levels[toolId] || createToolLevel(toolId);
       const next = updateToolLevelAfterCall(current, success, durationMs);
       return {
@@ -138,17 +156,19 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const thumbsUpTool = useCallback((toolId: string) => {
-    setToolLevels(prev => {
+    setToolLevels((prev) => {
       const current = prev.levels[toolId] || createToolLevel(toolId);
       return {
         ...prev,
         levels: { ...prev.levels, [toolId]: updateToolLevelAfterThumb(current, 'up') },
       };
     });
+    // Positive tool feedback advances the "Mastery Progression" quest.
+    recordSlimeEvent('tool_feedback');
   }, []);
 
   const thumbsDownTool = useCallback((toolId: string) => {
-    setToolLevels(prev => {
+    setToolLevels((prev) => {
       const current = prev.levels[toolId] || createToolLevel(toolId);
       return {
         ...prev,
@@ -158,36 +178,56 @@ export function ToolProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setToolApproval = useCallback((toolName: string, state: 'pending' | 'approved' | 'denied') => {
-    setToolApprovalState(prev => ({ ...prev, [toolName]: state }));
+    setToolApprovalState((prev) => ({ ...prev, [toolName]: state }));
   }, []);
 
-  // Merge tool levels loaded from the on-disk Vault. Used by the
-  // legacy AppContext's mount-time vault sync. Future code should
-  // use the focused `useTools()` hook directly.
   const mergeVaultToolLevels = useCallback((vaultLevels: Record<string, ToolLevel>) => {
     if (!vaultLevels || Object.keys(vaultLevels).length === 0) return;
-    setToolLevels(prev => ({ ...prev, levels: { ...prev.levels, ...vaultLevels } }));
+    setToolLevels((prev) => ({ ...prev, levels: { ...prev.levels, ...vaultLevels } }));
   }, []);
 
+  const executeTool = useCallback(
+    async (
+      name: string,
+      args: Record<string, any>,
+      onStream?: (chunk: string) => void,
+      seams?: ToolDispatcherSeams
+    ): Promise<any> => {
+      setIsExecutingTool(true);
+      try {
+        return await executeToolWithSettings(name, args, DEFAULT_TOOL_SETTINGS, onStream, undefined, seams);
+      } finally {
+        setIsExecutingTool(false);
+      }
+    },
+    []
+  );
+
   return (
-    <ToolContext.Provider value={{
-      toolSettings,
-      toolLevels,
-      toolRules,
-      isExecutingTool,
-      activeTools,
-      toolApprovalState,
-      toggleTool,
-      setToolRule,
-      resetToolSettings,
-      getToolLevel,
-      recordToolCall,
-      thumbsUpTool,
-      thumbsDownTool,
-      setToolApproval,
-      setIsExecutingTool,
-      mergeVaultToolLevels,
-    }}>
+    <ToolContext.Provider
+      value={{
+        toolSettings,
+        toolLevels,
+        toolRules,
+        isExecutingTool,
+        activeTools,
+        toolApprovalState,
+        toggleTool,
+        setToolRule,
+        resetToolSettings,
+        getToolLevel,
+        recordToolCall,
+        thumbsUpTool,
+        thumbsDownTool,
+        setToolApproval,
+        setIsExecutingTool,
+        mergeVaultToolLevels,
+        executeTool,
+        executeToolWithSettings,
+        cancelToolExecution,
+        executeToolsParallel,
+      }}
+    >
       {children}
     </ToolContext.Provider>
   );
@@ -198,3 +238,5 @@ export function useTools() {
   if (!context) throw new Error('useTools must be used within ToolProvider');
   return context;
 }
+
+export { TOOL_DEFINITIONS, AVAILABLE_TOOLS, getEnabledTools };

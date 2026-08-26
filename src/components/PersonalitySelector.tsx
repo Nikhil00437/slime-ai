@@ -1,11 +1,13 @@
 /**
  * Personality Selector - Rotating lineup of AI personas
- * Shows above the message input
+ * Shows above the message input with Slime Game Theme accents
  */
 
 import React, { useState } from 'react';
 import { Sparkles, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { PERSONALITY_PRESETS, Personality } from '../types';
+import { PersonalityIcon } from './Icon';
+import { slimeAudio } from '../utils/slimeAudio';
 
 interface PersonalitySelectorProps {
   activePersonalityId: string | null;
@@ -27,6 +29,7 @@ export const PersonalitySelector: React.FC<PersonalitySelectorProps> = ({
   const canScrollRight = scrollIndex + maxVisible < displayPersonalities.length;
 
   const handleScroll = (direction: 'left' | 'right') => {
+    slimeAudio.playPop();
     if (direction === 'left') {
       setScrollIndex(Math.max(0, scrollIndex - 1));
     } else {
@@ -35,6 +38,7 @@ export const PersonalitySelector: React.FC<PersonalitySelectorProps> = ({
   };
 
   const handlePersonalityClick = (personality: Personality) => {
+    slimeAudio.playPop();
     if (activePersonalityId === personality.id) {
       onPersonalitySelect(null);
     } else {
@@ -45,24 +49,25 @@ export const PersonalitySelector: React.FC<PersonalitySelectorProps> = ({
   if (displayPersonalities.length === 0) return null;
 
   return (
-    <div className={`flex items-center gap-1 ${
+    <div className={`flex items-center gap-1.5 ${
       compact 
         ? 'bg-transparent border-none p-0' 
-        : 'px-2 py-2 bg-gradient-to-r from-dark-900/90 via-dark-800/90 to-dark-900/90 border-b border-dark-700/30 backdrop-blur-sm'
+        : 'px-3 py-1.5 bg-dark-900/80 border-b border-dark-800/80 backdrop-blur-md'
     }`}>
       {/* Label */}
       {!compact && (
-        <div className="flex items-center gap-1.5 px-2 text-xs text-dark-500 shrink-0">
-          <Sparkles size={12} className="text-purple-400" />
-          <span className="hidden sm:inline font-medium">Personas</span>
+        <div className="flex items-center gap-1.5 px-1.5 text-xs text-dark-400 shrink-0 font-mono">
+          <Sparkles size={12} className="text-slime-400" />
+          <span className="hidden sm:inline font-semibold">PERSONAS</span>
         </div>
       )}
 
       {/* Scroll left */}
       {canScrollLeft && (
         <button
+          type="button"
           onClick={() => handleScroll('left')}
-          className="p-1 text-dark-500 hover:text-dark-300 hover:bg-dark-700/50 rounded transition-colors shrink-0"
+          className="p-1 text-dark-400 hover:text-dark-200 hover:bg-dark-800 rounded transition-colors shrink-0 cursor-pointer"
           title="Scroll left"
         >
           <ChevronLeft size={14} />
@@ -70,39 +75,40 @@ export const PersonalitySelector: React.FC<PersonalitySelectorProps> = ({
       )}
 
       {/* Personality icons */}
-      <div className="flex items-center gap-1 flex-1 justify-start overflow-x-auto scrollbar-hide max-w-[280px] sm:max-w-xs">
+      <div className="flex items-center gap-1.5 flex-1 justify-start overflow-x-auto scrollbar-hide max-w-[280px] sm:max-w-xs">
         {visiblePersonalities.map((personality) => {
           const isActive = activePersonalityId === personality.id;
 
           return (
             <button
               key={personality.id}
+              type="button"
               onClick={() => handlePersonalityClick(personality)}
               className={`
-                relative group flex items-center gap-1.5 px-2 py-1 rounded-lg
-                transition-all duration-200 cursor-pointer shrink-0
+                relative group flex items-center gap-1.5 px-2.5 py-1 rounded-lg
+                transition-all duration-150 cursor-pointer shrink-0 btn-slime-tactile
                 ${isActive
-                  ? 'bg-purple-500/20 border border-purple-500/40 text-purple-300'
-                  : 'bg-dark-800/50 border border-transparent hover:bg-dark-700/40 hover:border-dark-600/30 text-dark-400'
+                  ? 'bg-slime-500/20 border border-slime-500/40 text-slime-300 shadow-sm'
+                  : 'bg-dark-800/50 border border-dark-700/50 hover:bg-dark-700/60 hover:border-dark-600 text-dark-300'
                 }
               `}
               title={personality.name}
             >
               {/* Icon */}
-              <span className={`text-sm ${isActive ? '' : 'opacity-70 group-hover:opacity-100'}`}>
-                {personality.icon}
+              <span className={`text-sm ${isActive ? '' : 'opacity-75 group-hover:opacity-100'}`}>
+                <PersonalityIcon id={personality.id} size={16} />
               </span>
 
               {/* Name - show when not compact, or when active in compact mode */}
               {(!compact || isActive) && (
-                <span className="text-xs group-hover:text-dark-300">
+                <span className="text-xs font-medium group-hover:text-dark-100">
                   {personality.name}
                 </span>
               )}
 
               {/* Active indicator */}
               {isActive && !compact && (
-                <div className="absolute -top-1 -right-1 w-2 h-2 bg-purple-400 rounded-full animate-pulse" />
+                <div className="absolute -top-1 -right-1 w-2 h-2 bg-slime-400 rounded-full animate-pulse" />
               )}
             </button>
           );
@@ -112,8 +118,9 @@ export const PersonalitySelector: React.FC<PersonalitySelectorProps> = ({
       {/* Scroll right */}
       {canScrollRight && (
         <button
+          type="button"
           onClick={() => handleScroll('right')}
-          className="p-1 text-dark-500 hover:text-dark-300 hover:bg-dark-700/50 rounded transition-colors shrink-0"
+          className="p-1 text-dark-400 hover:text-dark-200 hover:bg-dark-800 rounded transition-colors shrink-0 cursor-pointer"
           title="Scroll right"
         >
           <ChevronRight size={14} />
@@ -122,16 +129,20 @@ export const PersonalitySelector: React.FC<PersonalitySelectorProps> = ({
 
       {/* Active personality indicator - only if not compact */}
       {activePersonalityId && !compact && (
-        <div className="ml-2 flex items-center gap-1.5 px-2 py-1 bg-purple-500/10 border border-purple-500/20 rounded-lg shrink-0">
-          <span className="text-xs text-purple-400">
-            {PERSONALITY_PRESETS.find(p => p.id === activePersonalityId)?.icon}
+        <div className="ml-2 flex items-center gap-1.5 px-2.5 py-1 bg-slime-500/10 border border-slime-500/30 rounded-lg shrink-0">
+          <span className="text-xs">
+            {activePersonalityId && <PersonalityIcon id={activePersonalityId} size={14} />}
           </span>
-          <span className="text-xs text-purple-300 hidden sm:inline">
+          <span className="text-xs font-semibold text-slime-300 hidden sm:inline">
             {PERSONALITY_PRESETS.find(p => p.id === activePersonalityId)?.name}
           </span>
           <button
-            onClick={() => onPersonalitySelect(null)}
-            className="ml-0.5 p-0.5 hover:bg-purple-500/20 rounded text-purple-400 hover:text-purple-300"
+            type="button"
+            onClick={() => {
+              slimeAudio.playPop();
+              onPersonalitySelect(null);
+            }}
+            className="ml-0.5 p-0.5 hover:bg-slime-500/20 rounded text-slime-400 hover:text-slime-300 cursor-pointer"
             title="Clear personality"
           >
             <X size={10} />

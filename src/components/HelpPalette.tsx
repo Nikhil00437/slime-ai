@@ -23,6 +23,12 @@ import {
   FileText,
   Bug,
   Brain,
+  Lightbulb,
+  Image,
+  Music,
+  Film,
+  BarChart3,
+  Laptop,
 } from 'lucide-react';
 
 interface HelpSection {
@@ -477,7 +483,7 @@ function KeyboardShortcutsSection() {
 
       <div className="bg-yellow-600/10 border border-yellow-500/20 rounded-xl p-4">
         <p className="text-sm text-yellow-300 flex items-start gap-2">
-          <span className="text-yellow-400 mt-0.5">💡</span>
+          <Lightbulb size={14} className="text-yellow-400 mt-0.5 shrink-0" aria-hidden="true" />
           <span>On Mac, use <kbd className="kbd">⌘</kbd> instead of <kbd className="kbd">Ctrl</kbd></span>
         </p>
       </div>
@@ -901,12 +907,12 @@ function FileAttachmentsSection() {
       <div className="bg-gradient-to-r from-cyan-600/10 to-blue-600/10 border border-cyan-500/20 rounded-xl p-5">
         <h3 className="text-lg font-semibold text-white mb-3">Supported File Types</h3>
         <div className="grid grid-cols-2 gap-3 text-sm">
-          <FileType icon="🖼️" name="Images" examples="PNG, JPG, GIF, WebP" />
-          <FileType icon="🎵" name="Audio" examples="MP3, WAV, OGG" />
-          <FileType icon="🎬" name="Video" examples="MP4, WebM" />
-          <FileType icon="📄" name="Documents" examples="PDF, TXT, Markdown" />
-          <FileType icon="📊" name="Data" examples="JSON, CSV" />
-          <FileType icon="💻" name="Code" examples="Any text file" />
+          <FileType icon={<Image size={18} aria-hidden="true" />} name="Images" examples="PNG, JPG, GIF, WebP" />
+          <FileType icon={<Music size={18} aria-hidden="true" />} name="Audio" examples="MP3, WAV, OGG" />
+          <FileType icon={<Film size={18} aria-hidden="true" />} name="Video" examples="MP4, WebM" />
+          <FileType icon={<FileText size={18} aria-hidden="true" />} name="Documents" examples="PDF, TXT, Markdown" />
+          <FileType icon={<BarChart3 size={18} aria-hidden="true" />} name="Data" examples="JSON, CSV" />
+          <FileType icon={<Laptop size={18} aria-hidden="true" />} name="Code" examples="Any text file" />
         </div>
       </div>
 
@@ -955,10 +961,10 @@ function FileAttachmentsSection() {
   );
 }
 
-function FileType({ icon, name, examples }: { icon: string; name: string; examples: string }) {
+function FileType({ icon, name, examples }: { icon: React.ReactNode; name: string; examples: string }) {
   return (
     <div className="flex items-center gap-3 bg-gray-800/50 rounded-lg px-3 py-2">
-      <span className="text-xl">{icon}</span>
+      <span className="text-xl flex items-center">{icon}</span>
       <div>
         <span className="text-white font-medium">{name}</span>
         <p className="text-xs text-gray-500">{examples}</p>

@@ -1,8 +1,9 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { Conversation, ChatMessage, SidebarBlockType, ProcessingStep, CodeBlock } from '../types';
 import { Attachment } from '../components/AttachmentInput';
 import { forkConversation } from '../api/conversation/fork';
 import { conversationToObsidian } from '../api/conversation/serializer';
+import { loadConversationsFromVault, saveConversationToVault, isVaultConnected } from '../api/vault';
 
 export interface ConversationContextType {
   conversations: Conversation[];
@@ -20,80 +21,122 @@ export interface ConversationContextType {
   searchConversation: (query: string) => string[];
   addMessage: (conversationId: string, message: ChatMessage) => void;
   updateMessage: (conversationId: string, messageId: string, updates: Partial<ChatMessage>) => void;
-  /**
-   * Render a single conversation as a Markdown string. Returns `null`
-   * when no conversation with the given id exists. The caller is
-   * responsible for any file-download/Blob wiring.
-   */
   exportConversationMarkdown: (id: string) => string | null;
-  /**
-   * Render a single conversation as an Obsidian-compatible Markdown
-   * note (wikilink images, Slime markers stripped). Returns `null`
-   * when no conversation with the given id exists.
-   */
   exportConversationObsidian: (id: string) => string | null;
-  /**
-   * Serialise the current conversations list (with streaming flags
-   * cleared) into a plain JSON-serialisable shape. Used for the
-   * "Export all" data-dump.
-   */
   exportConversationsAsJson: () => { conversations: Conversation[] };
-  /**
-   * Append conversations that are not already present (by id). The
-   * caller is responsible for parsing the JSON and for any merge of
-   * settings — this method only touches the conversation list.
-   */
   importConversationsFromJson: (incoming: Conversation[]) => void;
-  /**
-   * Toggle the per-conversation "memory enabled" flag. Bumps
-   * `updatedAt` so persistence (Vault) re-writes the conversation.
-   */
   toggleMemoryEnabled: (id: string) => void;
-  /**
-   * Best-effort clipboard write. Swallows the error so callers
-   * don't need a try/catch — they just want the copy button to
-   * feel responsive even when the browser denies clipboard access.
-   */
   copyMessageToClipboard: (content: string) => Promise<void>;
-  /**
-   * Set the per-message `activeBlock` on a conversation's
-   * `assistantSidebar`. Used by the Block State Machine to
-   * surface thinking/processing/coding panels in the right
-   * sidebar. Walks all conversations and messages, applying only
-   * to the matching messageId.
-   */
   setMessageSidebarActiveBlock: (messageId: string, block: SidebarBlockType) => void;
-  /**
-   * Raw setter for the conversations list. Exposed so the
-   * chat-orchestrator (and consumers that don't yet have a
-   * purpose-built reducer action) can stream-patch many fields at
-   * once. New code should prefer the specific mutators above.
-   */
   setConversations: React.Dispatch<React.SetStateAction<Conversation[]>>;
-  /**
-   * Append streaming thinking content to a single message. Used
-   * by the chat orchestrator while the model is reasoning. Creates
-   * the `assistantSidebar` if the message doesn't have one yet.
-   */
   updateMessageThinking: (messageId: string, content: string, isStreaming?: boolean) => void;
-  /**
-   * Replace the list of processing steps (multi-step tool calls)
-   * on a single message.
-   */
   updateMessageProcessing: (messageId: string, steps: ProcessingStep[]) => void;
-  /**
-   * Replace the list of code blocks on a single message.
-   */
   updateMessageCoding: (messageId: string, blocks: CodeBlock[]) => void;
+  reloadVaultConversations: () => Promise<void>;
+  isVaultSyncing: boolean;
 }
 
 const ConversationContext = createContext<ConversationContextType | null>(null);
 
 export function ConversationProvider({ children, initialConversations }: { children: React.ReactNode; initialConversations?: Conversation[] }) {
-  const [conversations, setConversations] = useState<Conversation[]>(initialConversations || []);
-  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [conversations, setConversations] = useState<Conversation[]>(() => {
+    if (initialConversations && initialConversations.length > 0) return initialConversations;
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const saved = localStorage.getItem('slime_conversations');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed;
+          }
+        }
+      }
+    } catch (e) {
+      console.warn('[ConversationContext] Failed to load cached conversations from localStorage:', e);
+    }
+    return [];
+  });
+
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(() => {
+    if (conversations.length > 0) return conversations[0].id;
+    return null;
+  });
+
+  const [isVaultSyncing, setIsVaultSyncing] = useState(false);
 
   const activeConversation = conversations.find(c => c.id === activeConversationId) || null;
+
+  // Debounced persistence to localStorage (avoiding serialization during streaming)
+  useEffect(() => {
+    const isAnyStreaming = conversations.some(c => c.messages.some(m => m.isStreaming));
+    if (isAnyStreaming) return;
+
+    const timer = setTimeout(() => {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          const clean = conversations.map(c => ({
+            ...c,
+            messages: c.messages.map(m => ({ ...m, isStreaming: false })),
+          }));
+          localStorage.setItem('slime_conversations', JSON.stringify(clean));
+        }
+      } catch (e) {
+        console.warn('[ConversationContext] Failed to persist conversations to localStorage:', e);
+      }
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [conversations]);
+
+  // Load / Reload conversations from Obsidian vault or IndexedDB fallback
+  const reloadVaultConversations = useCallback(async () => {
+    setIsVaultSyncing(true);
+    try {
+      const vaultConvs = await loadConversationsFromVault();
+      if (vaultConvs && vaultConvs.length > 0) {
+        setConversations(prev => {
+          const map = new Map<string, Conversation>();
+          // Existing in-memory
+          prev.forEach(c => map.set(c.id, c));
+          // Merge vault conversations (vault version or newer timestamp wins)
+          vaultConvs.forEach(c => {
+            const existing = map.get(c.id);
+            if (!existing || (c.updatedAt || 0) >= (existing.updatedAt || 0)) {
+              map.set(c.id, c);
+            }
+          });
+          const merged = Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          return merged;
+        });
+
+        // Set active conversation if none selected
+        setActiveConversationId(curr => curr || vaultConvs[0]?.id || null);
+      }
+    } catch (err) {
+      console.warn('[ConversationContext] Failed to load conversations from vault:', err);
+    } finally {
+      setIsVaultSyncing(false);
+    }
+  }, []);
+
+  // Auto-sync on mount, window focus, and vault change events
+  useEffect(() => {
+    reloadVaultConversations();
+
+    const handleFocus = () => {
+      reloadVaultConversations();
+    };
+    const handleVaultChanged = () => {
+      reloadVaultConversations();
+    };
+
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('slime:vault-changed', handleVaultChanged);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('slime:vault-changed', handleVaultChanged);
+    };
+  }, [reloadVaultConversations]);
 
   const createConversation = useCallback((modelId?: string, provider?: string): string => {
     const id = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -109,6 +152,12 @@ export function ConversationProvider({ children, initialConversations }: { child
     };
     setConversations(prev => [newConv, ...prev]);
     setActiveConversationId(id);
+
+    // Save to vault if connected
+    if (isVaultConnected()) {
+      saveConversationToVault(newConv).catch(console.error);
+    }
+
     return id;
   }, []);
 
@@ -129,11 +178,25 @@ export function ConversationProvider({ children, initialConversations }: { child
   }, []);
 
   const clearConversationMessages = useCallback((id: string) => {
-    setConversations(prev => prev.map(c => c.id === id ? { ...c, messages: [], updatedAt: Date.now() } : c));
+    setConversations(prev => prev.map(c => {
+      if (c.id !== id) return c;
+      const updated = { ...c, messages: [], updatedAt: Date.now() };
+      if (isVaultConnected()) {
+        saveConversationToVault(updated).catch(console.error);
+      }
+      return updated;
+    }));
   }, []);
 
   const togglePinConversation = useCallback((id: string) => {
-    setConversations(prev => prev.map(c => c.id === id ? { ...c, isPinned: !c.isPinned } : c));
+    setConversations(prev => prev.map(c => {
+      if (c.id !== id) return c;
+      const updated = { ...c, isPinned: !c.isPinned };
+      if (isVaultConnected()) {
+        saveConversationToVault(updated).catch(console.error);
+      }
+      return updated;
+    }));
   }, []);
 
   const duplicateConversation = useCallback((id: string) => {
@@ -149,23 +212,35 @@ export function ConversationProvider({ children, initialConversations }: { child
       updatedAt: Date.now(),
     };
     setConversations(prev => [duplicate, ...prev]);
+    if (isVaultConnected()) {
+      saveConversationToVault(duplicate).catch(console.error);
+    }
   }, [conversations]);
 
   const renameConversation = useCallback((id: string, newTitle: string) => {
-    setConversations(prev => prev.map(c => c.id === id ? { ...c, title: newTitle, updatedAt: Date.now() } : c));
+    setConversations(prev => prev.map(c => {
+      if (c.id !== id) return c;
+      const updated = { ...c, title: newTitle, updatedAt: Date.now() };
+      if (isVaultConnected()) {
+        saveConversationToVault(updated).catch(console.error);
+      }
+      return updated;
+    }));
   }, []);
 
   const branchConversation = useCallback((messageId: string) => {
     const parent = conversations.find(c => c.messages.some(m => m.id === messageId));
     if (!parent) return;
     const newId = `conv-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-    // Number among the parent's existing forks so sibling titles dedupe.
     const branchNumber =
       conversations.filter(c => c.parentId === parent.id).length + 1;
     const branched = forkConversation(parent, messageId, { newId, branchNumber });
     if (!branched) return;
     setConversations(prev => [branched, ...prev]);
     setActiveConversationId(newId);
+    if (isVaultConnected()) {
+      saveConversationToVault(branched).catch(console.error);
+    }
   }, [conversations]);
 
   const searchConversation = useCallback((query: string): string[] => {
@@ -181,25 +256,31 @@ export function ConversationProvider({ children, initialConversations }: { child
   }, [conversations]);
 
   const addMessage = useCallback((conversationId: string, message: ChatMessage) => {
-    setConversations(prev => prev.map(c => 
-      c.id === conversationId 
-        ? { ...c, messages: [...c.messages, message], updatedAt: Date.now() } 
-        : c
-    ));
+    setConversations(prev => prev.map(c => {
+      if (c.id !== conversationId) return c;
+      const updated = { ...c, messages: [...c.messages, message], updatedAt: Date.now() };
+      if (isVaultConnected() && !message.isStreaming) {
+        saveConversationToVault(updated).catch(console.error);
+      }
+      return updated;
+    }));
   }, []);
 
   const updateMessage = useCallback((conversationId: string, messageId: string, updates: Partial<ChatMessage>) => {
-    setConversations(prev => prev.map(c =>
-      c.id === conversationId
-        ? { ...c, messages: c.messages.map(m => m.id === messageId ? { ...m, ...updates } : m), updatedAt: Date.now() }
-        : c
-    ));
+    setConversations(prev => prev.map(c => {
+      if (c.id !== conversationId) return c;
+      const updated = {
+        ...c,
+        messages: c.messages.map(m => m.id === messageId ? { ...m, ...updates } : m),
+        updatedAt: Date.now(),
+      };
+      if (isVaultConnected() && updates.isStreaming === false) {
+        saveConversationToVault(updated).catch(console.error);
+      }
+      return updated;
+    }));
   }, []);
 
-  /**
-   * Build a Markdown rendering of a single conversation. Returns
-   * `null` when the id is unknown. Pure: no IO, no state mutation.
-   */
   const exportConversationMarkdown = useCallback((id: string): string | null => {
     const conv = conversations.find(c => c.id === id);
     if (!conv) return null;
@@ -212,20 +293,12 @@ export function ConversationProvider({ children, initialConversations }: { child
     return content;
   }, [conversations]);
 
-  /**
-   * Obsidian export of a single conversation. Pure: no IO.
-   */
   const exportConversationObsidian = useCallback((id: string): string | null => {
     const conv = conversations.find(c => c.id === id);
     if (!conv) return null;
     return conversationToObsidian(conv);
   }, [conversations]);
 
-  /**
-   * Serialise the conversations list for the full-data export. Clears
-   * `isStreaming` on every message because the consumer of the export
-   * is not the same tab that was streaming.
-   */
   const exportConversationsAsJson = useCallback((): { conversations: Conversation[] } => {
     return {
       conversations: conversations.map(c => ({
@@ -235,23 +308,27 @@ export function ConversationProvider({ children, initialConversations }: { child
     };
   }, [conversations]);
 
-  /**
-   * Append conversations whose id is not already in the list. Used by
-   * the data-import flow. No file IO; the caller parses the JSON.
-   */
   const importConversationsFromJson = useCallback((incoming: Conversation[]) => {
     if (!incoming || incoming.length === 0) return;
     setConversations(prev => {
       const existingIds = new Set(prev.map(c => c.id));
       const fresh = incoming.filter(c => !existingIds.has(c.id));
-      return [...fresh, ...prev];
+      const merged = [...fresh, ...prev];
+      if (isVaultConnected()) {
+        fresh.forEach(c => saveConversationToVault(c).catch(console.error));
+      }
+      return merged;
     });
   }, []);
 
   const toggleMemoryEnabled = useCallback((id: string) => {
     setConversations(prev => prev.map(c => {
       if (c.id !== id) return c;
-      return { ...c, memoryEnabled: !c.memoryEnabled, updatedAt: Date.now() };
+      const updated = { ...c, memoryEnabled: !c.memoryEnabled, updatedAt: Date.now() };
+      if (isVaultConnected()) {
+        saveConversationToVault(updated).catch(console.error);
+      }
+      return updated;
     }));
   }, []);
 
@@ -259,8 +336,6 @@ export function ConversationProvider({ children, initialConversations }: { child
     try {
       await navigator.clipboard.writeText(content);
     } catch (err) {
-      // Best-effort: the caller's copy button should still feel
-      // responsive even when the browser denies clipboard access.
       console.error('Failed to copy message to clipboard:', err);
     }
   }, []);
@@ -363,6 +438,8 @@ export function ConversationProvider({ children, initialConversations }: { child
       updateMessageThinking,
       updateMessageProcessing,
       updateMessageCoding,
+      reloadVaultConversations,
+      isVaultSyncing,
     }}>
       {children}
     </ConversationContext.Provider>

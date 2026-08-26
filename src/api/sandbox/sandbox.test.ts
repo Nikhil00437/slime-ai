@@ -169,4 +169,76 @@ describe('runSandboxedCode', () => {
     expect(typeof deps.createWorker).toBe('function');
     expect(deps.now()).toBeGreaterThan(0);
   });
+
+  it('strips TypeScript type annotations and runs TS code cleanly', async () => {
+    const tsCode = `
+      interface User {
+        name: string;
+        age: number;
+      }
+      type Result = number[];
+      const x: number = 40;
+      const y: number = 2;
+      const list: Result = [1, 2, 3] as Result;
+      function add(a: number, b: number): number {
+        return a + b;
+      }
+      return add(x, y);
+    `;
+    const result = await runSandboxedCode(tsCode, {}, makeDeps());
+    expect(result.status).toBe('ok');
+    expect(result.value).toBe(42);
+  });
+});
+
+describe('stripTypeAnnotations', () => {
+  it('strips interfaces and type aliases', async () => {
+    const { stripTypeAnnotations } = await import('./sandbox');
+    const input = `
+      interface Point {
+        x: number;
+        y: number;
+      }
+      export interface Node extends Point {
+        id: string;
+      }
+      type ID = string | number;
+      export type Coord = [number, number];
+      const p = { x: 1, y: 2 };
+    `;
+    const output = stripTypeAnnotations(input);
+    expect(output).not.toContain('interface Point');
+    expect(output).not.toContain('interface Node');
+    expect(output).not.toContain('type ID');
+    expect(output).not.toContain('type Coord');
+    expect(output).toContain('const p = { x: 1, y: 2 };');
+  });
+
+  it('strips variable and function parameter/return type annotations', async () => {
+    const { stripTypeAnnotations } = await import('./sandbox');
+    const input = `
+      const count: number = 10;
+      let name: string = 'Alice';
+      function multiply(a: number, b: number): number {
+        return a * b;
+      }
+      const sum = (x: number, y: number): number => x + y;
+    `;
+    const output = stripTypeAnnotations(input);
+    expect(output).toContain('const count = 10;');
+    expect(output).toContain("let name = 'Alice';");
+    expect(output).toContain('function multiply(a, b) {');
+    expect(output).toContain('const sum = (x, y) => x + y;');
+  });
+
+  it('strips as and satisfies casts', async () => {
+    const { stripTypeAnnotations } = await import('./sandbox');
+    const input = `
+      const val = (42 as unknown as number);
+      const obj = { foo: 'bar' } satisfies Record<string, string>;
+    `;
+    const output = stripTypeAnnotations(input);
+    expect(output).not.toContain('as unknown as number');
+    expect(output).not.toContain('satisfies Record');
+  });
 });

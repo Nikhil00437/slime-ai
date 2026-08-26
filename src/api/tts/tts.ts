@@ -27,8 +27,11 @@ export interface TtsUtterance {
 
 /** The minimal speech-synthesis surface the module drives. */
 export interface SpeechSynthesisLike {
-  speak(utterance: TtsUtterance, handlers: { onend: () => void; onerror: () => void }): void;
+  speak(utterance: TtsUtterance, handlers: { onstart?: () => void; onend: () => void; onerror: () => void }): void;
   cancel(): void;
+  pause?(): void;
+  resume?(): void;
+  isPaused?(): boolean;
   getVoices(): TtsVoice[];
 }
 
@@ -43,8 +46,12 @@ export interface SpeakOptions {
   pitch?: number;
   /** BCP-47 language tag used for voice selection. Default 'en-US'. */
   lang?: string;
+  /** Specific voice name or URI identifier to match. */
+  voiceName?: string;
   /** Max characters per utterance. Default 240. */
   maxChunkChars?: number;
+  /** Fired once before each chunk starts playing. */
+  onChunkStart?: (chunkIndex: number, totalChunks: number) => void;
   /** Fired once after the final chunk finishes (not after cancel). */
   onDone?: () => void;
 }
@@ -54,6 +61,12 @@ export interface SpeakHandle {
   supported: boolean;
   /** Number of utterances queued (0 = nothing to say). */
   chunks: number;
+  /** Pause ongoing speech synthesis. */
+  pause(): void;
+  /** Resume paused speech synthesis. */
+  resume(): void;
+  /** Whether speech synthesis is currently paused. */
+  isPaused(): boolean;
   /** Stop speaking and suppress `onDone`. */
   cancel(): void;
 }
@@ -80,8 +93,8 @@ export function stripMarkdown(text: string): string {
   // Autolinks <https://...> and raw URLs.
   out = out.replace(/<[^>]+>/g, ' ').replace(/https?:\/\/\S+/g, ' ');
   // Headings, blockquotes, list markers, rules.
-  out = out.replace(/^\s{0,3}#{1,6}\s+/gm, '');
-  out = out.replace(/^\s{0,3}>\s?/gm, '');
+  out = out.replace(/^\s*#{1,6}\s+/gm, '');
+  out = out.replace(/^\s*>+\s?/gm, '');
   out = out.replace(/^\s*[-*+]\s+/gm, '');
   out = out.replace(/^\s*\d+[.)]\s+/gm, '');
   out = out.replace(/^\s*[-*_]{3,}\s*$/gm, ' ');
@@ -163,15 +176,29 @@ export function speakText(
   const clean = stripMarkdown(text);
   const chunks = chunkForSpeech(clean, maxChars);
   if (chunks.length === 0) {
-    return { supported: true, chunks: 0, cancel: () => {} };
+    return {
+      supported: true,
+      chunks: 0,
+      pause: () => {},
+      resume: () => {},
+      isPaused: () => false,
+      cancel: () => {},
+    };
   }
 
   const voices = deps.synthesis.getVoices();
+  const langPrefix = lang.toLowerCase().split('-')[0];
   const preferred =
-    voices.find((v) => v.lang.toLowerCase().startsWith(lang.toLowerCase())) ?? null;
+    (options.voiceName ? voices.find((v) => v.name === options.voiceName) : null) ??
+    voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase()) ??
+    voices.find((v) => v.lang.toLowerCase().startsWith(lang.toLowerCase()) || lang.toLowerCase().startsWith(v.lang.toLowerCase())) ??
+    voices.find((v) => v.lang.toLowerCase().split('-')[0] === langPrefix) ??
+    null;
 
   let remaining = chunks.length;
   let finished = false;
+  let localPaused = false;
+
   const done = (): void => {
     if (finished) return;
     remaining -= 1;
@@ -181,18 +208,37 @@ export function speakText(
     }
   };
 
-  for (const chunk of chunks) {
+  chunks.forEach((chunk, index) => {
     deps.synthesis.speak(
       { text: chunk, rate, pitch, lang, voice: preferred ?? undefined },
-      { onend: done, onerror: done },
+      {
+        onstart: () => options.onChunkStart?.(index + 1, chunks.length),
+        onend: done,
+        onerror: done,
+      },
     );
-  }
+  });
 
   return {
     supported: true,
     chunks: chunks.length,
+    pause: () => {
+      localPaused = true;
+      deps.synthesis.pause?.();
+    },
+    resume: () => {
+      localPaused = false;
+      deps.synthesis.resume?.();
+    },
+    isPaused: () => {
+      if (typeof deps.synthesis.isPaused === 'function') {
+        return deps.synthesis.isPaused();
+      }
+      return localPaused;
+    },
     cancel: () => {
       finished = true;
+      localPaused = false;
       deps.synthesis.cancel();
     },
   };
@@ -213,11 +259,15 @@ export function createBrowserTtsDeps(): TtsDeps {
             .find((v) => v.name === utterance.voice?.name);
           if (match) u.voice = match;
         }
+        if (handlers.onstart) u.onstart = handlers.onstart;
         u.onend = handlers.onend;
         u.onerror = handlers.onerror;
         window.speechSynthesis.speak(u);
       },
       cancel: () => window.speechSynthesis.cancel(),
+      pause: () => window.speechSynthesis.pause(),
+      resume: () => window.speechSynthesis.resume(),
+      isPaused: () => window.speechSynthesis.paused,
       getVoices: () =>
         window.speechSynthesis.getVoices().map((v) => ({
           name: v.name,

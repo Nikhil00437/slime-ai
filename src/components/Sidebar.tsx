@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { useProviders } from '../store/ProviderContext';
 import { useConversations } from '../store/ConversationContext';
@@ -10,8 +10,12 @@ import { buildBackup, isBackupEnvelope } from '../api/backup/backup';
 import { listTrashedConversations, restoreTrashedConversation, TrashedConversation } from '../api/vault';
 import { SettingsPanel } from './SettingsPanel';
 import { Conversation } from '../types';
-import { Plus, MessageSquare, Trash2, ChevronDown, ChevronUp, Settings, Cpu, Bot, Globe, Server, Zap, Search, Pin, Star, MoreVertical, Copy, GitBranch, Pencil, Download, User, Bug, BookOpen, Database, HelpCircle, Command, Menu, BarChart3, Activity, RotateCcw } from 'lucide-react';
+import { Plus, MessageSquare, Trash2, ChevronDown, ChevronUp, Settings, Cpu, Bot, Globe, Server, Zap, Search, Pin, Star, MoreVertical, Copy, GitBranch, Pencil, Download, User, Bug, BookOpen, Database, HelpCircle, Command, Menu, BarChart3, Activity, RotateCcw, Sparkles } from 'lucide-react';
 import logoUrl from '../assets/logo.jpg';
+import { SlimeCompanion } from './SlimeCompanion';
+import { SlimeQuestCard } from './SlimeQuestCard';
+import { slimeAudio } from '../utils/slimeAudio';
+import { useCompanionMood } from '../utils/companionMood';
 
 // Error Boundary Component
 class ErrorBoundary extends React.Component<
@@ -59,6 +63,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
   // Focused contexts (ADR-0001): the legacy `useAppContext` is no
   // longer used here. Conversation/provider/settings state all come
   // from their focused providers.
+  const companionMood = useCompanionMood();
   const {
     conversations,
     activeConversationId,
@@ -73,6 +78,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
     exportConversationObsidian,
     exportConversationsAsJson,
     importConversationsFromJson,
+    reloadVaultConversations,
+    isVaultSyncing,
   } = useConversations();
 
   const {
@@ -293,18 +300,80 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
     });
   };
 
-  // Sort conversations: pinned first, then by updatedAt (only list non-empty chats)
-  const sortedConversations = [...conversations]
-    .filter(c => c.messages.length > 0)
-    .sort((a, b) => {
+  // Structure conversation tree: root chats first, with child branches nested beneath their parent
+  const hierarchicalConversations = useMemo(() => {
+    const isBranchFilter = searchQuery.trim().toLowerCase() === '#branches';
+    let valid = conversations.filter((c) => c.messages.length > 0);
+
+    if (isBranchFilter) {
+      return valid
+        .filter((c) => !!c.parentId)
+        .map((conv) => ({
+          conv,
+          isBranch: true,
+          depth: conv.branchDepth ?? 1,
+        }));
+    }
+
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      valid = valid.filter(
+        (c) =>
+          c.title.toLowerCase().includes(q) ||
+          c.messages.some((m) => m.content.toLowerCase().includes(q))
+      );
+    }
+
+    const byId = new Map(valid.map((c) => [c.id, c]));
+    const childrenMap = new Map<string, typeof conversations>();
+    const roots: typeof conversations = [];
+
+    valid.forEach((c) => {
+      if (c.parentId && byId.has(c.parentId)) {
+        if (!childrenMap.has(c.parentId)) childrenMap.set(c.parentId, []);
+        childrenMap.get(c.parentId)!.push(c);
+      } else {
+        roots.push(c);
+      }
+    });
+
+    roots.sort((a, b) => {
       if (a.isPinned && !b.isPinned) return -1;
       if (!a.isPinned && b.isPinned) return 1;
       return b.updatedAt - a.updatedAt;
     });
 
+    const result: Array<{
+      conv: typeof conversations[0];
+      isBranch: boolean;
+      depth: number;
+    }> = [];
+
+    const traverse = (parent: typeof conversations[0], depth: number) => {
+      result.push({ conv: parent, isBranch: depth > 0, depth });
+      const children = childrenMap.get(parent.id) || [];
+      children.sort(
+        (a, b) =>
+          (a.branchDepth ?? 1) - (b.branchDepth ?? 1) || a.createdAt - b.createdAt
+      );
+      children.forEach((child) => traverse(child, depth + 1));
+    };
+
+    roots.forEach((root) => traverse(root, 0));
+    return result;
+  }, [conversations, searchQuery]);
+
+  const sortedConversations = hierarchicalConversations.map((h) => h.conv);
+
   const handleStartNewChat = () => {
+    slimeAudio.playSquish();
     setActiveConversation(null);
     onTabChange?.('chat');
+  };
+
+  const handleTabClick = (t: 'chat' | 'dashboard' | 'scraper' | 'memory' | 'settings' | '404') => {
+    slimeAudio.playPop();
+    onTabChange?.(t);
   };
 
   return (
@@ -322,10 +391,15 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
         {!isSidebarOpen ? (
           /* Collapsed sidebar - Modern vertical navigation strip */
           <div className="w-14 flex flex-col items-center h-full min-w-[56px] py-2.5 bg-dark-950/60 backdrop-blur-xl">
+            {/* Mini Slime Companion Mascot */}
+            <div className="mb-2">
+              <SlimeCompanion size="sm" mood={companionMood} bubblePlacement="right" />
+            </div>
+
             {/* Expand Toggle Button */}
             <button
               onClick={() => setIsSidebarOpen(true)}
-              className="p-2 text-dark-500 hover:text-dark-100 hover:bg-dark-800/60 rounded-lg transition-all duration-200 sidebar-icon-btn border border-transparent hover:border-dark-700/20 cursor-pointer"
+              className="p-2 text-dark-500 hover:text-dark-100 hover:bg-dark-800/60 rounded-lg transition-all duration-200 sidebar-icon-btn border border-transparent hover:border-dark-700/20 cursor-pointer btn-slime-tactile"
               title="Expand Sidebar"
             >
               <Menu size={17} />
@@ -334,7 +408,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
             {/* New Chat Button */}
             <button
               onClick={handleStartNewChat}
-              className={`p-2 mt-1.5 rounded-lg transition-all duration-200 sidebar-icon-btn border cursor-pointer ${
+              className={`p-2 mt-1.5 rounded-lg transition-all duration-200 sidebar-icon-btn border cursor-pointer btn-slime-tactile ${
                 activeTab === 'chat'
                   ? 'bg-slime-500/10 text-slime-400 border-slime-500/30 shadow-sm shadow-slime-500/10'
                   : 'text-slime-400 hover:text-slime-300 bg-slime-500/10 hover:bg-slime-500/20 border-slime-500/20 shadow-sm shadow-slime-500/5'
@@ -350,8 +424,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
             {/* Vertical App Tab Navigation */}
             <div className="flex flex-col gap-1 w-full px-1.5">
               <button
-                onClick={() => onTabChange?.('dashboard')}
-                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                onClick={() => handleTabClick('dashboard')}
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer btn-slime-tactile ${
                   activeTab === 'dashboard'
                     ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20 shadow-sm shadow-emerald-500/10'
                     : 'text-dark-500 hover:text-emerald-400 hover:bg-emerald-500/5 border-transparent'
@@ -362,8 +436,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
               </button>
 
               <button
-                onClick={() => onTabChange?.('scraper')}
-                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                onClick={() => handleTabClick('scraper')}
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer btn-slime-tactile ${
                   activeTab === 'scraper'
                     ? 'bg-cyan-500/10 text-cyan-400 border-cyan-500/20 shadow-sm shadow-cyan-500/10'
                     : 'text-dark-500 hover:text-cyan-400 hover:bg-cyan-500/5 border-transparent'
@@ -374,8 +448,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
               </button>
 
               <button
-                onClick={() => onTabChange?.('memory')}
-                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                onClick={() => handleTabClick('memory')}
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer btn-slime-tactile ${
                   activeTab === 'memory'
                     ? 'bg-violet-500/10 text-violet-400 border-violet-500/20 shadow-sm shadow-violet-500/10'
                     : 'text-dark-500 hover:text-violet-400 hover:bg-violet-500/5 border-transparent'
@@ -386,8 +460,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
               </button>
 
               <button
-                onClick={() => onTabChange?.('settings')}
-                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer ${
+                onClick={() => handleTabClick('settings')}
+                className={`p-2 rounded-lg transition-all duration-200 flex items-center justify-center border cursor-pointer btn-slime-tactile ${
                   activeTab === 'settings'
                     ? 'bg-dark-800/60 text-dark-100 border-dark-700/50 shadow-sm'
                     : 'text-dark-500 hover:text-dark-200 hover:bg-dark-800/40 border-transparent'
@@ -406,9 +480,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
               <button
                 onClick={() => {
                   setIsSidebarOpen(true);
-                  onTabChange?.('settings');
+                  handleTabClick('settings');
                 }}
-                className="w-8 h-8 rounded-full bg-slime-500/10 hover:bg-slime-500/20 border border-slime-500/20 hover:border-slime-500/40 flex items-center justify-center transition-all duration-200 cursor-pointer shadow-md shadow-slime-500/5"
+                className="w-8 h-8 rounded-full bg-slime-500/10 hover:bg-slime-500/20 border border-slime-500/20 hover:border-slime-500/40 flex items-center justify-center transition-all duration-200 cursor-pointer shadow-md shadow-slime-500/5 btn-slime-tactile"
                 title="Profile & Settings"
               >
                 <User size={15} className="text-slime-400" />
@@ -419,18 +493,27 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
           /* Expanded sidebar - Beautiful Dashboard Panel */
           <div className="flex flex-col h-full min-w-[288px]">
             {/* Header */}
-            <div className="p-4 border-b border-dark-700/30 shrink-0">
+            <div className="p-3.5 border-b border-dark-700/30 shrink-0 bg-dark-950/20">
               <div className="flex items-center justify-between mb-3">
-                <h2 className="text-lg font-bold text-dark-100 flex items-center gap-2 select-none">
-                  <img src={logoUrl} alt="Logo" className="w-8 h-8 rounded object-cover shadow-sm shadow-slime-500/20" /> Slime AI
-                </h2>
+                <div className="flex items-center gap-2.5">
+                  <SlimeCompanion size="sm" mood={companionMood} bubblePlacement="bottom" />
+                  <div>
+                    <h2 className="text-base font-bold text-dark-100 flex items-center gap-1.5 select-none font-display tracking-tight">
+                      Slime AI
+                      <span className="text-[10px] font-mono px-1.5 py-0.2 rounded-full bg-slime-500/20 text-slime-400 border border-slime-500/30">
+                        v2.6
+                      </span>
+                    </h2>
+                    <p className="text-[10px] font-mono text-dark-400">Cyber Bio-Vault Core</p>
+                  </div>
+                </div>
                 <div className="flex items-center gap-1">
                   <button
                     onClick={() => setIsSidebarOpen(false)}
-                    className="p-2 rounded-lg text-dark-500 hover:text-dark-100 hover:bg-dark-700/40 transition-colors cursor-pointer"
+                    className="p-1.5 rounded-lg text-dark-500 hover:text-dark-100 hover:bg-dark-700/40 transition-colors cursor-pointer"
                     title="Collapse Sidebar"
                   >
-                    <ChevronDown size={18} className="rotate-90" />
+                    <ChevronDown size={17} className="rotate-90" />
                   </button>
                 </div>
               </div>
@@ -438,11 +521,16 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
               {/* New Chat Button */}
               <button
                 onClick={handleStartNewChat}
-                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-medium text-dark-900 bg-gradient-to-r from-slime-500 to-teal-500 hover:from-slime-400 hover:to-teal-400 new-chat-btn shadow-md shadow-slime-500/20 hover:shadow-slime-500/30 transition-all duration-200 cursor-pointer"
+                className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl text-xs font-bold text-dark-950 btn-slime-primary cursor-pointer"
               >
-                <Plus size={18} />
-                New Chat
+                <Plus size={16} />
+                New Conversation
               </button>
+
+              {/* Slime Daily RPG Progression Bar */}
+              <div className="mt-2.5">
+                <SlimeQuestCard compact />
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto sidebar-scroll">
@@ -458,6 +546,18 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                       Recent Chats
                     </button>
                     <div className="flex items-center gap-1">
+                      {/* Sync Vault Chats button */}
+                      <button
+                        onClick={async () => {
+                          slimeAudio.playPop();
+                          await reloadVaultConversations();
+                        }}
+                        className="p-1 text-dark-500 hover:text-slime-400 transition-colors btn-press cursor-pointer"
+                        title="Sync / Reload Vault Chats"
+                      >
+                        <RotateCcw size={12} className={isVaultSyncing ? 'animate-spin text-slime-400' : ''} />
+                      </button>
+
                       {/* Import/Export buttons */}
                       <button
                         onClick={handleExportAll}
@@ -492,42 +592,42 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
 
                   {!collapsedSections.has('conversations') && (
                     <div className="flex-1 overflow-y-auto pb-2 sidebar-scroll min-h-0">
-                      {sortedConversations.length === 0 ? (
-                        <p className="text-xs text-dark-600 px-3 py-4 text-center select-none">
-                          No conversations yet
-                        </p>
+                      {hierarchicalConversations.length === 0 ? (
+                        <div className="px-3 py-4 text-center">
+                          <p className="text-xs text-dark-500 mb-2.5">
+                            {searchQuery ? 'No matching conversations' : 'No conversations loaded'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              slimeAudio.playSquish();
+                              await reloadVaultConversations();
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-mono font-semibold bg-slime-500/10 hover:bg-slime-500/20 text-slime-400 border border-slime-500/30 transition-all btn-slime-tactile cursor-pointer"
+                          >
+                            <RotateCcw size={11} className={isVaultSyncing ? 'animate-spin' : ''} />
+                            <span>{isVaultSyncing ? 'Scanning Vault...' : 'Sync Vault Chats'}</span>
+                          </button>
+                        </div>
                       ) : (
-                        sortedConversations.slice(0, 25).map((conv, index) => {
-                          // Get last message preview
-                          const lastMessage = conv.messages[conv.messages.length - 1];
-                          const lastMessagePreview = lastMessage?.content
-                            ? lastMessage.content.slice(0, 40).replace(/\n/g, ' ') + (lastMessage.content.length > 40 ? '...' : '')
-                            : '';
-
-                          // Relative time helper
-                          const getRelativeTime = (timestamp: number) => {
-                            const now = Date.now();
-                            const diff = now - timestamp;
-                            const minutes = Math.floor(diff / 60000);
-                            const hours = Math.floor(diff / 3600000);
-                            const days = Math.floor(diff / 86400000);
-
-                            if (minutes < 1) return 'Just now';
-                            if (minutes < 60) return `${minutes}m ago`;
-                            if (hours < 24) return `${hours}h ago`;
-                            if (days === 1) return 'Yesterday';
-                            if (days < 7) return `${days}d ago`;
-                            return new Date(timestamp).toLocaleDateString();
-                          };
+                        hierarchicalConversations.slice(0, 35).map(({ conv, isBranch, depth }, index) => {
+                          const isPinned = conv.isPinned;
+                          const isActive = activeConversationId === conv.id;
 
                           return (
                             <div
                               key={conv.id}
-                              title={conv.parentId ? `Forked conversation (depth ${conv.branchDepth ?? 1})` : undefined}
-                              className={`group sidebar-conversation-item flex items-center justify-between gap-2 mx-1.5 px-2.5 py-1.5 rounded-lg cursor-pointer transition-all duration-150 ${activeConversationId === conv.id
+                              title={conv.parentId ? `Forked conversation (depth ${conv.branchDepth ?? depth})` : undefined}
+                              style={isBranch ? { marginLeft: `${Math.min(depth, 3) * 12}px` } : undefined}
+                              className={`group sidebar-conversation-item flex items-center justify-between gap-2 mx-1.5 px-2.5 py-1.5 rounded-lg cursor-pointer transition-all duration-150 relative ${
+                                isBranch ? 'border-l-2 border-purple-500/30' : ''
+                              } ${
+                                isActive
                                   ? 'active text-slime-400 bg-slime-500/10 border border-slime-500/20 font-medium shadow-sm shadow-slime-500/5'
                                   : 'text-dark-400 hover:text-dark-100 border border-transparent hover:bg-dark-800/40'
-                                } ${conv.isPinned ? 'bg-dark-850/40 border border-dark-800/60' : ''} ${swipedConvId === conv.id ? 'bg-red-900/30' : ''}`}
+                              } ${isPinned ? 'bg-dark-850/40 border border-dark-800/60' : ''} ${
+                                swipedConvId === conv.id ? 'bg-red-900/30' : ''
+                              }`}
                               onTouchStart={(e) => setTouchStartX(e.touches[0].clientX)}
                               onTouchEnd={(e) => {
                                 if (touchStartX === null) return;
@@ -545,20 +645,22 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                               }}
                             >
                               <div className="flex items-center gap-2 min-w-0 flex-1 select-none">
-                                {conv.parentId ? (
+                                {isBranch || conv.parentId ? (
                                   <GitBranch
                                     size={13}
                                     className="text-purple-400 shrink-0"
-                                    style={{
-                                      marginLeft: Math.min(conv.branchDepth ?? 1, 3) * 5,
-                                    }}
                                   />
-                                ) : conv.isPinned ? (
+                                ) : isPinned ? (
                                   <Pin size={12} className="text-amber-400 shrink-0 pin-icon animate-pulse" />
                                 ) : (
-                                  <MessageSquare size={13} className={`shrink-0 opacity-80 ${activeConversationId === conv.id ? 'text-slime-400' : 'text-dark-500'}`} />
+                                  <MessageSquare size={13} className={`shrink-0 opacity-80 ${isActive ? 'text-slime-400' : 'text-dark-500'}`} />
                                 )}
                                 <span className="truncate text-xs font-medium tracking-tight flex-1">{conv.title}</span>
+                                {isBranch && (
+                                  <span className="text-[9px] font-mono font-semibold text-purple-300 bg-purple-950/60 border border-purple-500/30 px-1 py-0.2 rounded shrink-0">
+                                    Branch #{conv.branchDepth ?? depth}
+                                  </span>
+                                )}
                               </div>
 
                               {/* Conversation menu button */}
@@ -607,10 +709,10 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                     </div>
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between">
-                        <p className="text-xs font-bold text-white truncate">Guest User</p>
+                        <p className="text-xs font-bold text-dark-100 truncate">Guest User</p>
                         <ChevronUp size={12} className={`text-dark-500 transition-transform ${showProfileDropdown ? 'rotate-180' : ''}`} />
                       </div>
-                      <p className="text-[10px] text-slime-400 font-mono truncate" title={activeModelLabel}>{activeModelLabel}</p>
+                      <p className="text-[10px] text-slime-500 font-mono truncate font-medium" title={activeModelLabel}>{activeModelLabel}</p>
                     </div>
                   </button>
 
@@ -620,7 +722,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab = 'chat', onTabChang
                       <div className="fixed inset-0 z-40" onClick={() => setShowProfileDropdown(false)} />
                       <div className="absolute bottom-full left-2 right-2 mb-2 bg-dark-900/95 backdrop-blur-xl border border-dark-700/60 rounded-2xl shadow-2xl p-2 z-50 animate-fade-in">
                         <div className="px-3 py-2 border-b border-dark-800/60 mb-1">
-                          <p className="text-xs font-bold text-white">Slime AI Workspace</p>
+                          <p className="text-xs font-bold text-dark-100">Slime AI Workspace</p>
                           <p className="text-[10px] text-dark-400 truncate mt-0.5">Active LLM: <span className="text-slime-400 font-mono font-semibold">{activeModel?.name || 'None'}</span></p>
                         </div>
                         <div className="space-y-0.5 text-xs">

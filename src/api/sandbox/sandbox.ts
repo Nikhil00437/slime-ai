@@ -69,6 +69,36 @@ export function isRunnableLanguage(language: string): boolean {
   return RUNNABLE_LANGUAGES.has(language.trim().toLowerCase());
 }
 
+/**
+ * Lightweight in-browser TypeScript annotation stripper for runnable code.
+ * Removes interface/type declarations, type annotations (: string, : number[]),
+ * and as/satisfies type casts so JS workers execute TS snippets cleanly.
+ */
+export function stripTypeAnnotations(code: string): string {
+  let clean = code;
+  // Remove import type / export type statements
+  clean = clean.replace(/^\s*(?:export\s+|import\s+)type\s+[^;\n]+;?\s*$/gm, '');
+  // Remove interface declarations (multiline or singleline, indented or top-level, including nested generics)
+  clean = clean.replace(/^\s*(?:export\s+)?interface\s+[A-Za-z0-9_$]+[\s\S]*?\{[\s\S]*?\n\s*\}\s*$/gm, '');
+  clean = clean.replace(/^\s*(?:export\s+)?interface\s+[A-Za-z0-9_$]+[\s\S]*?\{[^\}]*\}\s*$/gm, '');
+  // Remove type alias declarations (multiline or singleline, indented or top-level)
+  clean = clean.replace(/^\s*(?:export\s+)?type\s+[A-Za-z0-9_$]+[\s\S]*?=\s*[\s\S]*?;/gm, '');
+  // Remove generic type params on functions: function foo<T>(...)
+  clean = clean.replace(/\bfunction\s+([A-Za-z0-9_$]+)\s*<[^>]*>\s*\(/g, 'function $1(');
+  // Remove satisfies expressions: expr satisfies Type
+  clean = clean.replace(/\s+satisfies\s+[A-Za-z0-9_$<>\[\]|,&]+/g, '');
+  // Remove 'as Type' type assertions (including 'as unknown as Type')
+  clean = clean.replace(/\s+as\s+(?:(?:unknown|any)\s+as\s+)?[A-Za-z0-9_$<>\[\]|,&]+(?=[,;\)\}\]\s\n=]|$)/g, '');
+  // Remove function return type annotations: (args): Type => or (args): Type {
+  clean = clean.replace(/\):\s*(?:readonly\s+)?[A-Za-z0-9_$<>\[\]|,&.\s]+\s*=>/g, ') =>');
+  clean = clean.replace(/\):\s*(?:readonly\s+)?[A-Za-z0-9_$<>\[\]|,&.\s]+\s*\{/g, ') {');
+  // Remove variable declaration type annotations: const x: number = 42
+  clean = clean.replace(/\b(const|let|var)\s+([A-Za-z0-9_$]+)\s*:\s*(?:readonly\s+)?[A-Za-z0-9_$<>\[\]|,&.\s]+?(?=\s*=|\s*;)/g, '$1 $2');
+  // Remove function parameter type annotations: (x: number, y: string) => or function(x: number)
+  clean = clean.replace(/(\(\s*|\s*,\s*)([A-Za-z0-9_$]+)\s*:\s*(?:readonly\s+)?[A-Za-z0-9_$<>\[\]|,&.\s]+?(?=\s*[,)=])/g, '$1$2');
+  return clean;
+}
+
 export type SandboxEvent =
   | { type: 'output'; stream: 'stdout' | 'stderr'; text: string }
   | { type: 'result'; ok: boolean; value?: unknown; error?: string };
@@ -223,7 +253,8 @@ export async function runSandboxedCode(
     });
 
     try {
-      worker.postMessage({ type: 'run', code });
+      const runnableCode = stripTypeAnnotations(code);
+      worker.postMessage({ type: 'run', code: runnableCode });
     } catch {
       finish({ status: 'error', output, error: 'Worker failed to start', durationMs: deps.now() - start });
     }

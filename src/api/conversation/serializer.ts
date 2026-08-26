@@ -132,6 +132,12 @@ export function conversationToMarkdown(conv: Conversation): string {
       lines.push('');
     }
 
+    // Save toolCallId if present
+    if (msg.toolCallId) {
+      lines.push(`[toolCallId: ${msg.toolCallId}]`);
+      lines.push('');
+    }
+
     // Save assistantSidebar if present
     if (msg.assistantSidebar) {
       lines.push(`[sidebar: ${msg.assistantSidebar.activeBlock}]`);
@@ -185,7 +191,7 @@ export function conversationToObsidian(conv: Conversation): string {
 
 export function markdownToConversation(
   content: string,
-  fileName: string
+  fileName: string = ''
 ): Conversation | null {
   try {
     const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---\n/);
@@ -255,51 +261,70 @@ export function markdownToConversation(
 
         // Extract sidebar data if present
         let assistantSidebar: any;
-        const sidebarMatch = sectionContent.match(/\[sidebar:\s*(.+?)\]/s);
-        if (sidebarMatch) {
-          const blockType = sidebarMatch[1] as SidebarBlockType;
+        if (sectionContent.includes('[sidebar:')) {
+          const sidebarMatch = sectionContent.match(/\[sidebar:\s*([^\]]+)\]/);
+          if (sidebarMatch) {
+            const blockType = sidebarMatch[1].trim() as SidebarBlockType;
+            const thinkingMatch = sectionContent.includes('[thinking:') ? sectionContent.match(/\[thinking:\s*({[\s\S]*?})\]/s) : null;
+            const processingMatch = sectionContent.includes('[processing:') ? sectionContent.match(/\[processing:\s*({[\s\S]*?})\]/s) : null;
+            const codingMatch = sectionContent.includes('[coding:') ? sectionContent.match(/\[coding:\s*({[\s\S]*?})\]/s) : null;
 
-          // Extract specific sidebar content
-          const thinkingMatch = sectionContent.match(/\[thinking:\s*({[\s\S]*})\]/s);
-          const processingMatch = sectionContent.match(/\[processing:\s*({[\s\S]*})\]/s);
-          const codingMatch = sectionContent.match(/\[coding:\s*({[\s\S]*})\]/s);
+            let thinkingObj: any;
+            if (thinkingMatch) {
+              try { thinkingObj = JSON.parse(thinkingMatch[1].trim()); } catch {}
+            }
+            let processingObj: any;
+            if (processingMatch) {
+              try { processingObj = JSON.parse(processingMatch[1].trim()); } catch {}
+            }
+            let codingObj: any;
+            if (codingMatch) {
+              try { codingObj = JSON.parse(codingMatch[1].trim()); } catch {}
+            }
 
-          assistantSidebar = {
-            activeBlock: blockType,
-            ...(thinkingMatch && { thinking: JSON.parse(thinkingMatch[1]) }),
-            ...(processingMatch && { processing: JSON.parse(processingMatch[1]) }),
-            ...(codingMatch && { coding: JSON.parse(codingMatch[1]) }),
-          };
+            assistantSidebar = {
+              activeBlock: blockType,
+              ...(thinkingObj && { thinking: thinkingObj }),
+              ...(processingObj && { processing: processingObj }),
+              ...(codingObj && { coding: codingObj }),
+            };
+          }
         }
 
         // Extract toolCalls if present (handles both objects and arrays)
         let toolCalls: any[] | undefined;
-        const toolCallsMatch = sectionContent.match(/\[toolCalls:\s*(\{.*?\}|\[.*?\])/s);
-        if (toolCallsMatch) {
-          try {
-            const parsed = JSON.parse(toolCallsMatch[1]);
-            // Ensure it's an array
-            toolCalls = Array.isArray(parsed) ? parsed : [parsed];
-          } catch {
-            // Invalid JSON, ignore
+        if (sectionContent.includes('[toolCalls:')) {
+          const toolCallsMatch = sectionContent.match(/\[toolCalls:\s*([\s\S]*?)\](?:\r?\n|$)/);
+          if (toolCallsMatch) {
+            try {
+              const parsed = JSON.parse(toolCallsMatch[1].trim());
+              // Ensure it's an array
+              toolCalls = Array.isArray(parsed) ? parsed : [parsed];
+            } catch {
+              // Invalid JSON, ignore
+            }
           }
         }
 
         // Extract toolCallId if present
         let toolCallId: string | undefined;
-        const toolCallIdMatch = sectionContent.match(/\[toolCallId:\s*(.+?)\]/s);
-        if (toolCallIdMatch) {
-          toolCallId = toolCallIdMatch[1].trim();
+        if (sectionContent.includes('[toolCallId:')) {
+          const toolCallIdMatch = sectionContent.match(/\[toolCallId:\s*([^\]]+)\]/);
+          if (toolCallIdMatch) {
+            toolCallId = toolCallIdMatch[1].trim();
+          }
         }
 
         // Extract compareResponses if present
         let compareResponses: any;
-        const compareMatch = sectionContent.match(/\[compareResponses:\s*(\{[\s\S]*?\})\]/s);
-        if (compareMatch) {
-          try {
-            compareResponses = JSON.parse(compareMatch[1]);
-          } catch {
-            // ignore
+        if (sectionContent.includes('[compareResponses:')) {
+          const compareMatch = sectionContent.match(/\[compareResponses:\s*([\s\S]*?)\](?:\r?\n|$)/);
+          if (compareMatch) {
+            try {
+              compareResponses = JSON.parse(compareMatch[1].trim());
+            } catch {
+              // ignore
+            }
           }
         }
 
@@ -308,46 +333,52 @@ export function markdownToConversation(
         // `![name](url)`; files/audio/video are `[File: name](url)`.
         const attachments: ChatMessage['attachments'] = [];
         let contentWithAttachments = sectionContent;
-        const imageMatch = contentWithAttachments.match(/!\[([^\]]*)\]\(([^)]+)\)/);
-        if (imageMatch) {
-          const name = imageMatch[1] || 'image';
-          const url = imageMatch[2];
-          attachments.push({
-            type: 'image',
-            name,
-            url,
-            mimeType: url.startsWith('data:') ? url.slice(5, url.indexOf(';')) : 'image/png',
-          });
-          contentWithAttachments = contentWithAttachments.replace(/!\[[^\]]*\]\([^)]+\)/, '').trim();
+        if (contentWithAttachments.includes('![')) {
+          const imageMatch = contentWithAttachments.match(/!\[([^\]]*)\]\(([^)]+)\)/);
+          if (imageMatch) {
+            const name = imageMatch[1] || 'image';
+            const url = imageMatch[2];
+            attachments.push({
+              type: 'image',
+              name,
+              url,
+              mimeType: url.startsWith('data:') ? url.slice(5, url.indexOf(';')) : 'image/png',
+            });
+            contentWithAttachments = contentWithAttachments.replace(/!\[[^\]]*\]\([^)]+\)/, '').trim();
+          }
         }
-        const fileMatch = contentWithAttachments.match(/\[File:\s*([^\]]*)\]\(([^)]+)\)/);
-        if (fileMatch) {
-          const name = fileMatch[1].trim();
-          const url = fileMatch[2];
-          const type: 'file' | 'audio' | 'video' = url.startsWith('data:audio/')
-            ? 'audio'
-            : url.startsWith('data:video/')
-              ? 'video'
-              : 'file';
-          attachments.push({
-            type,
-            name,
-            url,
-            mimeType: url.startsWith('data:') ? url.slice(5, url.indexOf(';')) : 'application/octet-stream',
-          });
-          contentWithAttachments = contentWithAttachments.replace(/\[File:\s*[^\]]*\]\([^)]+\)/, '').trim();
+        if (contentWithAttachments.includes('[File:')) {
+          const fileMatch = contentWithAttachments.match(/\[File:\s*([^\]]*)\]\(([^)]+)\)/);
+          if (fileMatch) {
+            const name = fileMatch[1].trim();
+            const url = fileMatch[2];
+            const type: 'file' | 'audio' | 'video' = url.startsWith('data:audio/')
+              ? 'audio'
+              : url.startsWith('data:video/')
+                ? 'video'
+                : 'file';
+            attachments.push({
+              type,
+              name,
+              url,
+              mimeType: url.startsWith('data:') ? url.slice(5, url.indexOf(';')) : 'application/octet-stream',
+            });
+            contentWithAttachments = contentWithAttachments.replace(/\[File:\s*[^\]]*\]\([^)]+\)/, '').trim();
+          }
         }
 
         // Remove the sidebar, toolCalls, compareResponses, and toolCallId markers from content
-        let cleanContent = contentWithAttachments
-          .replace(/\[sidebar:\s*.+?\]/gs, '')
-          .replace(/\[thinking:\s*{[\s\S]*}\]/gs, '')
-          .replace(/\[processing:\s*{[\s\S]*}\]/gs, '')
-          .replace(/\[coding:\s*{[\s\S]*}\]/gs, '')
-          .replace(/\[toolCalls:\s*(\{.*?\}|\[.*?\])\]/gs, '')
-          .replace(/\[toolCallId:\s*.*?\]/gs, '')
-          .replace(/\[compareResponses:\s*\{[\s\S]*?\}\]/gs, '')
-          .trim();
+        let cleanContent = contentWithAttachments;
+        if (cleanContent.includes('[')) {
+          cleanContent = cleanContent
+            .replace(/\[(?:sidebar:\s*[^\]]+|thinking:\s*[\s\S]*?|processing:\s*[\s\S]*?|coding:\s*[\s\S]*?|toolCalls:\s*[\s\S]*?|toolCallId:\s*[^\]]+|compareResponses:\s*[\s\S]*?)\](?:\r?\n)?/g, '')
+            .trim();
+        }
+
+        const parsedTimestamp = match[3] ? new Date(match[3]).getTime() : NaN;
+        const msgTimestamp = isNaN(parsedTimestamp)
+          ? (frontmatter.createdAt || Date.now())
+          : parsedTimestamp;
 
         messages.push({
           id: `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -355,7 +386,7 @@ export function markdownToConversation(
           content: cleanContent,
           model: messageModel,
           provider: frontmatter.provider || 'ollama',
-          timestamp: new Date(match[3]).getTime(),
+          timestamp: msgTimestamp,
           toolCalls,
           toolCallId,
           assistantSidebar,
@@ -366,7 +397,7 @@ export function markdownToConversation(
     }
 
     return {
-      id: String(frontmatter.id || fileName.replace('.md', '')),
+      id: String(frontmatter.id || (fileName ? fileName.replace('.md', '') : 'untitled')),
       title: String(frontmatter.title || 'Untitled'),
       messages,
       createdAt: frontmatter.createdAt || Date.now(),

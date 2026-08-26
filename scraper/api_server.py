@@ -224,7 +224,7 @@ async def get_crawler(headless: bool = True) -> AsyncWebCrawler:
             viewport_height=720,
             text_mode=False,
             verbose=False,
-            browser_args=[
+            extra_args=[
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
                 "--disable-extensions",

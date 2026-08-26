@@ -73,11 +73,21 @@ function buildMenu(win: BrowserWindow): void {
   Menu.setApplicationMenu(menu);
 }
 
+// The Electron shell loads the *real* Slime-AI web app: the single-file
+// Vite build (`viteSingleFile`) at dist/index.html. Same UI, same features
+// as the site by construction. The old hand-rolled renderer is gone.
+const SITE_HTML = join(__dirname, '..', '..', '..', 'dist', 'index.html');
+const smokeTest = process.argv.includes('--smoke-test');
+
 function createWindow(): void {
   const win = new BrowserWindow({
     width: 1100,
     height: 800,
     backgroundColor: '#0f1117',
+    // Frameless window: the renderer draws its own title bar with
+    // window controls (min/max/close) wired through IPC.
+    frame: false,
+    titleBarStyle: 'hidden',
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -85,8 +95,35 @@ function createWindow(): void {
     },
   });
 
-  win.loadFile(join(__dirname, '..', '..', 'renderer.html'));
+  win.loadFile(SITE_HTML).catch((err: unknown) => {
+    console.error('[Main] Failed to load dist/index.html. Run `npm run build` first.', err);
+  });
+  win.webContents.on('did-fail-load', (_e, code, desc) => {
+    if (smokeTest) {
+      console.error('SMOKE_FAIL', code, desc);
+      app.exit(1);
+    }
+  });
   win.webContents.on('did-finish-load', () => {
+    if (smokeTest) {
+      // The page loaded — but did the React app actually mount?
+      win.webContents
+        .executeJavaScript('document.getElementById("root")?.children.length ?? 0')
+        .then((mounted: number) => {
+          if (mounted > 0) {
+            console.log('SMOKE_OK');
+            app.exit(0);
+          } else {
+            console.error('SMOKE_FAIL root never mounted');
+            app.exit(1);
+          }
+        })
+        .catch((err: unknown) => {
+          console.error('SMOKE_FAIL', err);
+          app.exit(1);
+        });
+      return;
+    }
     getVault().init().then((status) => win.webContents.send(IPC.VAULT_STATUS, status));
   });
 }
@@ -174,6 +211,36 @@ function registerIpc(): void {
     stopScraperSidecar();
     const projectRoot = join(__dirname, '..', '..');
     return startScraperSidecar(projectRoot);
+  });
+
+  // ── Window controls (custom title bar) ────────────────────────────
+  ipcMain.on(IPC.WINDOW_MINIMIZE, (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.minimize();
+  });
+
+  ipcMain.on(IPC.WINDOW_MAXIMIZE_TOGGLE, (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+  });
+
+  ipcMain.on(IPC.WINDOW_CLOSE, (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.close();
+  });
+
+  ipcMain.handle(IPC.WINDOW_IS_MAXIMIZED, (event) => {
+    return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
+  });
+
+  // Push maximize-state changes to the renderer so the max/restore
+  // icon can stay in sync.
+  ipcMain.on(IPC.WINDOW_MAXIMIZED_CHANGED, (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return;
+    const notify = () => win.webContents.send(IPC.WINDOW_MAXIMIZED_CHANGED, win.isMaximized());
+    win.on('maximize', notify);
+    win.on('unmaximize', notify);
   });
 }
 

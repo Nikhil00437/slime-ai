@@ -177,3 +177,79 @@ hello
     expect(parsed!.messages[0].content).toContain('[File: old-report.pdf]');
   });
 });
+
+describe('markdownToConversation thinking blocks and timestamp parsing', () => {
+  it('extracts thinking block with non-greedy regex correctly', () => {
+    const md = `---
+id: "c-thinking"
+title: "Thinking Test"
+model: "llama3"
+provider: "ollama"
+createdAt: 1700000000000
+updatedAt: 1700000100000
+---
+
+## Assistant (11/15/2023, 10:00:00 AM)
+
+[sidebar: thinking]
+[thinking: {"content":"step 1 then step 2","duration":1200}]
+[processing: {"status":"done"}]
+
+Here is the final answer.
+`;
+    const parsed = markdownToConversation(md, 'c-thinking.md');
+    expect(parsed).not.toBeNull();
+    expect(parsed!.messages[0].assistantSidebar).toBeDefined();
+    expect(parsed!.messages[0].assistantSidebar?.activeBlock).toBe('thinking');
+    expect(parsed!.messages[0].assistantSidebar?.thinking).toEqual({
+      content: 'step 1 then step 2',
+      duration: 1200,
+    });
+    expect(parsed!.messages[0].assistantSidebar?.processing).toEqual({
+      status: 'done',
+    });
+    expect(parsed!.messages[0].content).toBe('Here is the final answer.');
+  });
+
+  it('safely falls back to frontmatter.createdAt or Date.now() when timestamp is invalid NaN', () => {
+    const md = `---
+id: "c-bad-date"
+title: "Bad Date Test"
+model: "llama3"
+provider: "ollama"
+createdAt: 1700000050000
+updatedAt: 1700000100000
+---
+
+## User (Invalid Date String)
+
+Hello with invalid date header
+`;
+    const parsed = markdownToConversation(md, 'c-bad-date.md');
+    expect(parsed).not.toBeNull();
+    expect(parsed!.messages).toHaveLength(1);
+    expect(parsed!.messages[0].timestamp).toBe(1700000050000);
+    expect(parsed!.messages[0].content).toBe('Hello with invalid date header');
+  });
+
+  it('safely falls back to Date.now() when timestamp is NaN and frontmatter.createdAt is missing', () => {
+    const md = `---
+id: "c-no-created"
+title: "No CreatedAt Test"
+model: "llama3"
+provider: "ollama"
+---
+
+## User (Not a date)
+
+Hello world
+`;
+    const before = Date.now();
+    const parsed = markdownToConversation(md, 'c-no-created.md');
+    const after = Date.now();
+    expect(parsed).not.toBeNull();
+    expect(parsed!.messages).toHaveLength(1);
+    expect(parsed!.messages[0].timestamp).toBeGreaterThanOrEqual(before);
+    expect(parsed!.messages[0].timestamp).toBeLessThanOrEqual(after);
+  });
+});

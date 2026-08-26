@@ -40,67 +40,89 @@ export async function startScraperSidecar(projectRoot: string): Promise<ScraperS
     return { running: true, port: SCRAPER_PORT };
   }
 
-  const pythonCmd = process.platform === 'win32' ? 'python' : 'python3';
+  const candidates = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
   const scriptPath = join(projectRoot, 'scraper', 'api_server.py');
 
-  try {
-    console.log(`[ScraperSidecar] Spawning sidecar: ${pythonCmd} ${scriptPath}`);
-    scraperProcess = spawn(pythonCmd, [scriptPath], {
-      cwd: join(projectRoot, 'scraper'),
-      env: {
-        ...process.env,
-        PYTHONUNBUFFERED: '1',
-        HOST: SCRAPER_HOST,
-        PORT: String(SCRAPER_PORT),
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+  for (const pythonCmd of candidates) {
+    try {
+      console.log(`[ScraperSidecar] Attempting to spawn sidecar with ${pythonCmd}`);
+      const proc = spawn(pythonCmd, [scriptPath], {
+        cwd: join(projectRoot, 'scraper'),
+        env: {
+          ...process.env,
+          PYTHONUNBUFFERED: '1',
+          HOST: SCRAPER_HOST,
+          PORT: String(SCRAPER_PORT),
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
 
-    if (scraperProcess.pid) {
-      console.log(`[ScraperSidecar] Sidecar spawned with PID ${scraperProcess.pid}`);
+      const spawnedPromise = new Promise<boolean>((resolve) => {
+        proc.on('error', (err: any) => {
+          if (err.code === 'ENOENT') {
+            console.warn(`[ScraperSidecar] ${pythonCmd} not found on PATH`);
+            resolve(false);
+          } else {
+            console.error('[ScraperSidecar] Failed to start sidecar:', err.message);
+            resolve(false);
+          }
+        });
+        // If pid is assigned immediately, assume process started
+        if (proc.pid) {
+          scraperProcess = proc;
+          resolve(true);
+        }
+      });
+
+      const success = await spawnedPromise;
+      if (success && scraperProcess) break;
+    } catch {
+      continue;
     }
+  }
 
-    scraperProcess.stdout?.on('data', (data) => {
-      console.log(`[ScraperSidecar:stdout] ${data.toString().trim()}`);
-    });
-
-    scraperProcess.stderr?.on('data', (data) => {
-      console.warn(`[ScraperSidecar:stderr] ${data.toString().trim()}`);
-    });
-
-    scraperProcess.on('exit', (code, signal) => {
-      console.log(`[ScraperSidecar] Sidecar exited with code ${code}, signal ${signal}`);
-      scraperProcess = null;
-    });
-
-    scraperProcess.on('error', (err) => {
-      console.error('[ScraperSidecar] Failed to start sidecar:', err.message);
-      scraperProcess = null;
-    });
-
-    // Wait up to 5 seconds for health endpoint to become ready
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 500));
-      const healthy = await checkScraperHealth();
-      if (healthy) {
-        console.log('[ScraperSidecar] Sidecar health check passed!');
-        return { running: true, port: SCRAPER_PORT, pid: scraperProcess?.pid };
-      }
-    }
-
+  if (!scraperProcess) {
     return {
       running: false,
       port: SCRAPER_PORT,
-      pid: scraperProcess?.pid,
-      error: 'Sidecar spawned but health check timed out.',
-    };
-  } catch (err: any) {
-    return {
-      running: false,
-      port: SCRAPER_PORT,
-      error: err.message || 'Failed to spawn scraper process.',
+      error: 'Python executable not found on system PATH. Scraper sidecar disabled.',
     };
   }
+
+  scraperProcess.stdout?.on('data', (data) => {
+    console.log(`[ScraperSidecar:stdout] ${data.toString().trim()}`);
+  });
+
+  scraperProcess.stderr?.on('data', (data) => {
+    console.warn(`[ScraperSidecar:stderr] ${data.toString().trim()}`);
+  });
+
+  scraperProcess.on('exit', (code, signal) => {
+    console.log(`[ScraperSidecar] Sidecar exited with code ${code}, signal ${signal}`);
+    scraperProcess = null;
+  });
+
+  scraperProcess.on('error', (err) => {
+    console.error('[ScraperSidecar] Failed to start sidecar:', err.message);
+    scraperProcess = null;
+  });
+
+  // Wait up to 5 seconds for health endpoint to become ready
+  for (let i = 0; i < 10; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const healthy = await checkScraperHealth();
+    if (healthy) {
+      console.log('[ScraperSidecar] Sidecar health check passed!');
+      return { running: true, port: SCRAPER_PORT, pid: scraperProcess?.pid };
+    }
+  }
+
+  return {
+    running: false,
+    port: SCRAPER_PORT,
+    pid: scraperProcess?.pid,
+    error: 'Sidecar spawned but health check timed out.',
+  };
 }
 
 /**

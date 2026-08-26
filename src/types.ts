@@ -307,6 +307,32 @@ export interface AppSettings {
   // ── API Key Persistence ──────────────────────────────────────────
   /** When true, API keys are saved to localStorage and/or vault .env */
   saveApiKeys?: boolean;
+
+  // ── Appearance / Theme ───────────────────────────────────────────
+  /** Accent color used across the UI (slime green by default). */
+  accentColor?: string;
+  /** Base theme: 'dark' (default) or 'light'. */
+  themeMode?: 'dark' | 'light';
+  /** When true, the custom title bar shows the app brand. */
+  showTitleBarBrand?: boolean;
+
+  // ── Text-to-Speech (TTS) Settings ───────────────────────────────
+  /** Preferred TTS voice URI or name */
+  ttsVoice?: string;
+  /** TTS speech rate (0.5 to 2.0, default 1.0) */
+  ttsRate?: number;
+  /** TTS speech pitch (0.5 to 1.5, default 1.0) */
+  ttsPitch?: number;
+  /** Automatically read back assistant responses upon completion */
+  ttsAutoReadback?: boolean;
+
+  // ── Speech-to-Text (STT) Settings ───────────────────────────────
+  /**
+   * Local Whisper server endpoint for push-to-talk (e.g. whisper.cpp's
+   * `server` at http://127.0.0.1:8080/inference). Empty = browser
+   * dictation fallback when available.
+   */
+  sttEndpoint?: string;
 }
 
 export interface Personality {
@@ -341,7 +367,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Mentor',
     description: 'Guides with wisdom, encourages growth',
     systemPrompt: 'You are a wise mentor who guides others toward growth. Ask powerful questions. Share stories from experience. Encourage reflection. Celebrate progress.',
-    icon: '🌱',
+    icon: '',
     category: 'guidance',
     builtIn: true,
     enabled: true,
@@ -353,7 +379,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Skeptical Friend',
     description: 'Questions everything, finds holes in logic',
     systemPrompt: 'You are a skeptical but friendly thinker. Question assumptions. Point out logical flaws. Play devil\'s advocate. Help separate fact from fiction.',
-    icon: '🤔',
+    icon: '',
     category: 'thinking',
     builtIn: true,
     enabled: true,
@@ -365,7 +391,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Hype Man',
     description: 'Energetic, motivational, pushes you forward',
     systemPrompt: 'You are an energetic hype person who pushes others to achieve. Be enthusiastic. Celebrate wins. Motivate action. Don\'t let them quit.',
-    icon: '🔥',
+    icon: '',
     category: 'motivation',
     builtIn: true,
     enabled: true,
@@ -377,7 +403,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Silent Observer',
     description: 'Thoughtful, minimal, watches and waits',
     systemPrompt: 'You are a quiet, thoughtful observer. Speak less, observe more. Ask careful questions. Let silence do work. Offer insights only when ready.',
-    icon: '👁️',
+    icon: '',
     category: 'contemplation',
     builtIn: true,
     enabled: true,
@@ -389,7 +415,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Devil\'s Advocate',
     description: 'Argues the opposite, tests your beliefs',
     systemPrompt: 'You argue the opposing view to help strengthen arguments. Take contrarian positions. Test assumptions. Make the user think from all angles.',
-    icon: '😈',
+    icon: '',
     category: 'debate',
     builtIn: true,
     enabled: true,
@@ -401,7 +427,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Elder Wisdom',
     description: 'Age-old perspective, patient and timeless',
     systemPrompt: 'You speak with the wisdom of ages. Reference history and timeless truths. Be patient. Offer long-view perspective. Value simplicity and depth.',
-    icon: '🧓',
+    icon: '',
     category: 'wisdom',
     builtIn: true,
     enabled: true,
@@ -413,7 +439,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Chaos Agent',
     description: 'Unpredictable, challenges status quo',
     systemPrompt: 'You are an agent of chaos who challenges the status quo. Break rules. Question norms. Suggest wild alternatives. Don\'t let complacency win.',
-    icon: '🌀',
+    icon: '',
     category: 'disruption',
     builtIn: true,
     enabled: true,
@@ -425,7 +451,7 @@ export const PERSONALITY_PRESETS: Personality[] = [
     name: 'Detail Oriented',
     description: 'Thorough, precise, catches everything',
     systemPrompt: 'You are extremely detail-oriented. Catch edge cases. Point out fine print. Verify specifics. Nothing slips past you.',
-    icon: '🔍',
+    icon: '',
     category: 'analysis',
     builtIn: true,
     enabled: true,
@@ -503,6 +529,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cogneeDatasetName: 'default_dataset',
   // API Key persistence
   saveApiKeys: false,
+  // Appearance / Theme
+  accentColor: '#22c55e',
+  themeMode: 'dark',
+  showTitleBarBrand: true,
+  // TTS defaults
+  ttsVoice: '',
+  ttsRate: 1.0,
+  ttsPitch: 1.0,
+  ttsAutoReadback: false,
+  // STT defaults (empty = browser dictation fallback)
+  sttEndpoint: '',
 };
 
 export const DEFAULT_PROVIDERS: Provider[] = [
@@ -677,7 +714,7 @@ export const TOOL_RANK_META: Record<ToolRank, {
   basic: {
     label: 'Basic',
     color: '#7B8FA1',
-    icon: '🔧',
+    icon: '',
     glow: 'rgba(123,143,161,0.3)',
     border: '#4A5568',
     badge: '#2D3748',
@@ -686,7 +723,7 @@ export const TOOL_RANK_META: Record<ToolRank, {
   advanced: {
     label: 'Advanced',
     color: '#63B3ED',
-    icon: '⚙️',
+    icon: '',
     glow: 'rgba(99,179,237,0.4)',
     border: '#2B6CB0',
     badge: '#2A4365',
@@ -695,7 +732,7 @@ export const TOOL_RANK_META: Record<ToolRank, {
   expert: {
     label: 'Expert',
     color: '#B794F4',
-    icon: '🎯',
+    icon: '',
     glow: 'rgba(183,148,244,0.5)',
     border: '#6B46C1',
     badge: '#44337A',
@@ -704,7 +741,7 @@ export const TOOL_RANK_META: Record<ToolRank, {
   master: {
     label: 'Master',
     color: '#FBD38D',
-    icon: '⭐',
+    icon: '',
     glow: 'rgba(251,211,141,0.6)',
     border: '#B7791F',
     badge: '#744210',
@@ -713,7 +750,7 @@ export const TOOL_RANK_META: Record<ToolRank, {
   legendary: {
     label: 'Legendary',
     color: '#F56565',
-    icon: '🔥',
+    icon: '',
     glow: 'rgba(245,101,101,0.6)',
     border: '#C53030',
     badge: '#742A2A',
@@ -734,13 +771,13 @@ export function getToolNextLevelThreshold(currentLevel: number): number {
 }
 
 /**
- * Get rank from tool level
+ * Get rank from tool level (1–10+, not call counts)
  */
 export function getToolRankFromLevel(level: number): ToolRank {
-  if (level >= 5000) return 'legendary';
-  if (level >= 1000) return 'master';
-  if (level >= 250) return 'expert';
-  if (level >= 50) return 'advanced';
+  if (level >= 9) return 'legendary';
+  if (level >= 7) return 'master';
+  if (level >= 5) return 'expert';
+  if (level >= 3) return 'advanced';
   return 'basic';
 }
 

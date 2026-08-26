@@ -16,6 +16,10 @@ import { AttachmentInput, Attachment, getCapabilityFilters, filterModelsByCapabi
 import { calculateMessageCost, formatCost, formatTokenCount } from '../api/pricing';
 import { PersonalitySelector } from './PersonalitySelector';
 import AITextLoading from './AITextLoading';
+import { SlimeCompanion } from './SlimeCompanion';
+import { SlimeDoodle } from './art/SlimeDoodles';
+import { useCompanionMood } from '../utils/companionMood';
+import { slimeAudio } from '../utils/slimeAudio';
 import {
   Send,
   Square,
@@ -60,11 +64,29 @@ import {
   Command,
   Settings,
   Paperclip,
+  Mic,
+  Network,
   Volume2,
   Database,
   CloudOff,
+  Play,
+  Pause,
+  Split,
+  LayoutGrid,
+  Trophy,
+  Eye,
 } from 'lucide-react';
+import { castVote } from '../api/conversation/compare';
 import { LoopControlPanel } from './LoopControlPanel';
+import {
+  getBrowserSpeechRecognition,
+  startBrowserDictation,
+  transcribeAudioBlob,
+  resolveSttEndpoint,
+  type DictationHandle,
+} from '../api/stt/whisper';
+import { hasLineage } from '../api/conversation/lineage';
+import { ColonyTreeView } from './ColonyTreeView';
 
 function fileToBase64(file: File, readerRef?: React.MutableRefObject<FileReader | null>): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -440,12 +462,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     setIsCompareMode,
     compareModels,
     setCompareModels,
+    setError,
   } = useSettings();
   const { isExecutingTool, activeTools } = useTools();
   const { knowledgeBases } = useRag();
   const { loopState, loopPaused, startLoop, pauseLoop, resumeLoop, cancelLoop } = useLoop();
   const {
     sendMessage,
+    broadcastCompareMessage,
     stopStreaming,
     regenerateLastResponse,
     regenerateResponse,
@@ -459,6 +483,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   // Use active conversation messages directly
   const messages = activeConversation?.messages || [];
   const isStreaming = isLoading;
+  // Live companion mood (thinking/processing/glitch/sleeping) for the
+  // empty-state mascot.
+  const companionMood = useCompanionMood();
 
   // Attached RAG knowledge base (per-conversation retrieval).
   const attachedKb = knowledgeBases.find(kb => kb.id === activeConversation?.ragKnowledgeBaseId) ?? null;
@@ -489,27 +516,18 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         c.id === activeConversationId
           ? {
               ...c,
-              messages: c.messages.map((m) => {
-                if (m.id === messageId && m.compareResponses) {
-                  const updatedCompare = { ...m.compareResponses };
-                  Object.keys(updatedCompare).forEach((key) => {
-                    updatedCompare[key] = {
-                      ...updatedCompare[key],
-                      rating: key === modelId ? 'better' : 'worse',
-                    };
-                  });
-                  return {
-                    ...m,
-                    compareResponses: updatedCompare,
-                  };
-                }
-                return m;
-              }),
+              messages: c.messages.map((m) =>
+                m.id === messageId ? castVote(m, modelId) : m
+              ),
             }
           : c
       )
     );
   };
+
+  const [compareViewModes, setCompareViewModes] = useState<Record<string, 'cards' | 'diff'>>({});
+  const [isSpeakingPaused, setIsSpeakingPaused] = useState(false);
+  const [speechChunkInfo, setSpeechChunkInfo] = useState<{ current: number; total: number } | null>(null);
 
   // Toggle read-aloud for an assistant message. Tapping the active
   // message again stops playback (src/api/tts/tts.ts).
@@ -518,36 +536,163 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       ttsHandleRef.current?.cancel();
       ttsHandleRef.current = null;
       setSpeakingMessageId(null);
+      setIsSpeakingPaused(false);
+      setSpeechChunkInfo(null);
       return;
     }
     ttsHandleRef.current?.cancel();
     if (!content.trim()) return;
     void import('../api/tts/tts').then((tts) => {
       if (!tts.isSpeechSynthesisSupported()) return;
-      const handle = tts.speakText(content, {
-        onDone: () => {
-          ttsHandleRef.current = null;
-          setSpeakingMessageId(null);
+      const handle = tts.speakText(
+        content,
+        {
+          voiceName: settings.ttsVoice || undefined,
+          rate: settings.ttsRate ?? 1.0,
+          pitch: settings.ttsPitch ?? 1.0,
+          onChunkStart: (chunkIndex, totalChunks) => {
+            setSpeechChunkInfo({ current: chunkIndex + 1, total: totalChunks });
+          },
+          onDone: () => {
+            ttsHandleRef.current = null;
+            setSpeakingMessageId(null);
+            setIsSpeakingPaused(false);
+            setSpeechChunkInfo(null);
+          },
         },
-      }, tts.createBrowserTtsDeps());
+        tts.createBrowserTtsDeps()
+      );
       if (handle.chunks === 0) return;
       ttsHandleRef.current = handle;
       setSpeakingMessageId(messageId);
+      setIsSpeakingPaused(false);
     });
   };
+
+  const pauseResumeSpeak = () => {
+    if (!ttsHandleRef.current) return;
+    if (isSpeakingPaused) {
+      ttsHandleRef.current.resume?.();
+      setIsSpeakingPaused(false);
+    } else {
+      ttsHandleRef.current.pause?.();
+      setIsSpeakingPaused(true);
+    }
+  };
+
+  // Auto-readback when response finishes streaming
+  const wasLoadingRef = useRef(false);
+  useEffect(() => {
+    if (wasLoadingRef.current && !isLoading && settings.ttsAutoReadback && activeConversation) {
+      const msgs = activeConversation.messages;
+      const lastMsg = msgs[msgs.length - 1];
+      if (lastMsg && lastMsg.role === 'assistant' && lastMsg.content.trim()) {
+        toggleSpeak(lastMsg.id, lastMsg.content);
+      }
+    }
+    wasLoadingRef.current = isLoading;
+  }, [isLoading, settings.ttsAutoReadback, activeConversation]);
 
   const renderCompareResponses = (message: ChatMessage) => {
     if (!message.compareResponses) return null;
     const models = Object.keys(message.compareResponses);
     const responses = message.compareResponses;
+    const isDiffView = compareViewModes[message.id] === 'diff' && models.length >= 2;
+
+    const renderTextDiffView = () => {
+      const m1 = models[0];
+      const m2 = models[1];
+      const text1 = responses[m1]?.content || '';
+      const text2 = responses[m2]?.content || '';
+      const words1 = text1.split(/(\s+)/);
+      const words2 = text2.split(/(\s+)/);
+      const set2 = new Set(words2.filter((w) => w.trim()));
+      const set1 = new Set(words1.filter((w) => w.trim()));
+
+      return (
+        <div className="flex-1 min-w-0 flex flex-col gap-3 p-4 bg-black/60 rounded-2xl border border-dark-800">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pb-2 border-b border-dark-800 text-xs font-mono font-semibold">
+            <div className="flex items-center justify-between text-amber-400">
+              <span className="flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-amber-400" />
+                <span>{m1}</span>
+              </span>
+              <span className="text-[10px] text-dark-500 font-normal">Original baseline</span>
+            </div>
+            <div className="flex items-center justify-between text-emerald-400">
+              <span className="flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                <span>{m2}</span>
+              </span>
+              <span className="text-[10px] text-dark-500 font-normal">Challenger diff</span>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs font-sans leading-relaxed">
+            {/* Model 1 text with differences highlighted in amber */}
+            <div className="p-3 rounded-xl bg-dark-900/60 border border-dark-800/80 overflow-y-auto max-h-[500px] select-text">
+              {words1.map((word, idx) => {
+                const isDiff = word.trim() && !set2.has(word);
+                return (
+                  <span
+                    key={idx}
+                    className={isDiff ? 'bg-amber-500/20 text-amber-300 px-0.5 rounded font-medium' : 'text-dark-200'}
+                  >
+                    {word}
+                  </span>
+                );
+              })}
+            </div>
+
+            {/* Model 2 text with additions highlighted in emerald */}
+            <div className="p-3 rounded-xl bg-dark-900/60 border border-dark-800/80 overflow-y-auto max-h-[500px] select-text">
+              {words2.map((word, idx) => {
+                const isDiff = word.trim() && !set1.has(word);
+                return (
+                  <span
+                    key={idx}
+                    className={isDiff ? 'bg-emerald-500/20 text-emerald-300 px-0.5 rounded font-medium' : 'text-dark-200'}
+                  >
+                    {word}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      );
+    };
 
     return (
       <div className="w-full mt-2 flex flex-col md:flex-row gap-4 border border-dark-700/30 rounded-2xl bg-dark-950/20 p-4 backdrop-blur-md animate-msg-appear">
         {/* Left Diagnostics Column (Width: ~280px / 1/4 layout) */}
         <div className="w-full md:w-[280px] shrink-0 flex flex-col gap-3 pr-0 md:pr-4 border-r border-dark-800/40">
-          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-dark-400">
-            <GitCompare size={14} className="text-slime-400 animate-pulse" />
-            <span>Slime-Arena Diagnostics</span>
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-dark-400">
+              <GitCompare size={14} className="text-slime-400 animate-pulse" />
+              <span>Slime-Arena</span>
+            </div>
+            {models.length >= 2 && (
+              <div className="flex items-center bg-dark-900 border border-dark-800 rounded-lg p-0.5 text-[10px]">
+                <button
+                  onClick={() => setCompareViewModes((prev) => ({ ...prev, [message.id]: 'cards' }))}
+                  className={`px-2 py-0.5 rounded-md transition-all ${
+                    !isDiffView ? 'bg-dark-750 text-white font-medium shadow-sm' : 'text-dark-400 hover:text-dark-200'
+                  }`}
+                  title="Cards view"
+                >
+                  <LayoutGrid size={11} />
+                </button>
+                <button
+                  onClick={() => setCompareViewModes((prev) => ({ ...prev, [message.id]: 'diff' }))}
+                  className={`px-2 py-0.5 rounded-md transition-all ${
+                    isDiffView ? 'bg-dark-750 text-white font-medium shadow-sm' : 'text-dark-400 hover:text-dark-200'
+                  }`}
+                  title="Text diff view"
+                >
+                  <Split size={11} />
+                </button>
+              </div>
+            )}
           </div>
           <div className="flex flex-col gap-2">
             {models.map((modelId) => {
@@ -601,7 +746,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   </div>
                   {resp.rating === 'better' && (
                     <div className="mt-2 text-[9px] font-bold text-slime-400 uppercase tracking-wider flex items-center gap-1">
-                      🏆 Rated Winner
+                      <Trophy size={10} aria-hidden="true" /> Rated Winner
                     </div>
                   )}
                 </div>
@@ -610,95 +755,99 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           </div>
         </div>
 
-        {/* Right side-by-side columns (Remaining space) */}
-        <div className="flex-1 min-w-0 grid grid-cols-1 md:grid-cols-2 gap-4">
-          {models.map((modelId) => {
-            const resp = responses[modelId];
-            const isStreaming = resp.isStreaming;
-            const hasError = !!resp.error;
-            const isWinner = resp.rating === 'better';
-            
-            return (
-              <div
-                key={modelId}
-                className={`flex flex-col rounded-2xl border transition-all duration-500 relative ds-vault-card group/card ${
-                  isWinner
-                    ? 'border-slime-500/40 shadow-[0_0_20px_rgba(26,243,126,0.06)]'
-                    : 'border-dark-800 hover:border-dark-700/60'
-                }`}
-              >
-                {/* Card Header */}
-                <div className="flex items-center justify-between p-3.5 border-b border-dark-800 bg-dark-900/30 rounded-t-2xl">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className={`w-2 h-2 rounded-full ${
-                      hasError ? 'bg-red-400' : isStreaming ? 'bg-slime-400 animate-pulse' : 'bg-dark-500'
-                    }`} />
-                    <span className="text-xs font-bold text-white truncate max-w-[140px] md:max-w-xs uppercase tracking-wider">
-                      {modelId}
-                    </span>
-                  </div>
-                  
-                  {/* Actions */}
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      onClick={() => {
-                        navigator.clipboard.writeText(resp.content);
-                      }}
-                      className="p-1.5 hover:bg-dark-800 rounded-lg text-dark-500 hover:text-dark-200 transition-colors cursor-pointer flex items-center justify-center"
-                      title="Copy response"
-                    >
-                      <Copy size={12} />
-                    </button>
+        {/* Right side: Either Diff View or side-by-side cards */}
+        {isDiffView ? (
+          renderTextDiffView()
+        ) : (
+          <div className="flex-1 min-w-0 grid grid-cols-1 md:grid-cols-2 gap-4">
+            {models.map((modelId) => {
+              const resp = responses[modelId];
+              const isStreaming = resp.isStreaming;
+              const hasError = !!resp.error;
+              const isWinner = resp.rating === 'better';
+              
+              return (
+                <div
+                  key={modelId}
+                  className={`flex flex-col rounded-2xl border transition-all duration-500 relative ds-vault-card group/card ${
+                    isWinner
+                      ? 'border-slime-500/40 shadow-[0_0_20px_rgba(26,243,126,0.06)]'
+                      : 'border-dark-800 hover:border-dark-700/60'
+                  }`}
+                >
+                  {/* Card Header */}
+                  <div className="flex items-center justify-between p-3.5 border-b border-dark-800 bg-dark-900/30 rounded-t-2xl">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className={`w-2 h-2 rounded-full ${
+                        hasError ? 'bg-red-400' : isStreaming ? 'bg-slime-400 animate-pulse' : 'bg-dark-500'
+                      }`} />
+                      <span className="text-xs font-bold text-white truncate max-w-[140px] md:max-w-xs uppercase tracking-wider">
+                        {modelId}
+                      </span>
+                    </div>
+                    
+                    {/* Actions */}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        onClick={() => {
+                          navigator.clipboard.writeText(resp.content);
+                        }}
+                        className="p-1.5 hover:bg-dark-800 rounded-lg text-dark-500 hover:text-dark-200 transition-colors cursor-pointer flex items-center justify-center"
+                        title="Copy response"
+                      >
+                        <Copy size={12} />
+                      </button>
 
-                    <button
-                      onClick={() => handleVoteWinner(message.id, modelId)}
-                      className={`flex items-center gap-1 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
-                        isWinner
-                          ? 'bg-slime-500/20 text-slime-400 border border-slime-500/30 shadow-[0_0_8px_rgba(26,243,126,0.08)]'
-                          : 'bg-dark-800 hover:bg-dark-750 text-dark-400 hover:text-dark-200 border border-dark-700/40 hover:border-dark-600/40'
-                      }`}
-                    >
-                      {isWinner ? '🏆 Winner' : 'Vote Winner'}
-                    </button>
+                      <button
+                        onClick={() => handleVoteWinner(message.id, modelId)}
+                        className={`flex items-center gap-1 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider rounded-lg transition-all cursor-pointer ${
+                          isWinner
+                            ? 'bg-slime-500/20 text-slime-400 border border-slime-500/30 shadow-[0_0_8px_rgba(26,243,126,0.08)]'
+                            : 'bg-dark-800 hover:bg-dark-750 text-dark-400 hover:text-dark-200 border border-dark-700/40 hover:border-dark-600/40'
+                        }`}
+                      >
+                        {isWinner ? (<><Trophy size={10} aria-hidden="true" /> Winner</>) : 'Vote Winner'}
+                      </button>
+                    </div>
                   </div>
-                </div>
 
-                {/* Card Body */}
-                <div className="flex-1 p-4 overflow-y-auto max-h-[500px] text-sm text-dark-200 whitespace-pre-wrap leading-relaxed select-text">
-                  {hasError ? (
-                    <div className="flex items-start gap-2 text-red-400/90 text-xs bg-red-950/10 border border-red-500/20 p-3.5 rounded-xl">
-                      <AlertTriangle size={14} className="shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-semibold uppercase tracking-wider text-[10px] mb-1">Streaming Error</div>
-                        <div className="font-mono">{resp.error}</div>
+                  {/* Card Body */}
+                  <div className="flex-1 p-4 overflow-y-auto max-h-[500px] text-sm text-dark-200 whitespace-pre-wrap leading-relaxed select-text">
+                    {hasError ? (
+                      <div className="flex items-start gap-2 text-red-400/90 text-xs bg-red-950/10 border border-red-500/20 p-3.5 rounded-xl">
+                        <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold uppercase tracking-wider text-[10px] mb-1">Streaming Error</div>
+                          <div className="font-mono">{resp.error}</div>
+                        </div>
                       </div>
-                    </div>
-                  ) : resp.content ? (
-                    <MarkdownRenderer content={resp.content} />
-                  ) : (
-                    <div className="flex items-center justify-center p-4">
-                      <AITextLoading
-                        mode="generating"
-                        interval={2500}
-                        size="sm"
-                      />
-                    </div>
-                  )}
-                </div>
+                    ) : resp.content ? (
+                      <MarkdownRenderer content={resp.content} />
+                    ) : (
+                      <div className="flex items-center justify-center p-4">
+                        <AITextLoading
+                          mode="generating"
+                          interval={2500}
+                          size="sm"
+                        />
+                      </div>
+                    )}
+                  </div>
 
-                {/* Telemetry Footer */}
-                <div className="px-4 py-2 border-t border-dark-800 bg-dark-950/40 rounded-b-2xl flex items-center justify-between text-[9px] font-mono uppercase tracking-wider text-dark-600">
-                  <div>
-                    {resp.responseTime ? `Latency: ${(resp.responseTime / 1000).toFixed(2)}s` : 'Estimating...'}
-                  </div>
-                  <div>
-                    {resp.tokensPerSec ? `Speed: ${resp.tokensPerSec} t/s` : ''}
+                  {/* Telemetry Footer */}
+                  <div className="px-4 py-2 border-t border-dark-800 bg-dark-950/40 rounded-b-2xl flex items-center justify-between text-[9px] font-mono uppercase tracking-wider text-dark-600">
+                    <div>
+                      {resp.responseTime ? `Latency: ${(resp.responseTime / 1000).toFixed(2)}s` : 'Estimating...'}
+                    </div>
+                    <div>
+                      {resp.tokensPerSec ? `Speed: ${resp.tokensPerSec} t/s` : ''}
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     );
   };
@@ -711,7 +860,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const [_showMessageMenu, _setShowMessageMenu] = useState<string | null>(null);
   const [_copiedMessageId, _setCopiedMessageId] = useState<string | null>(null);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
-  const ttsHandleRef = useRef<{ cancel(): void } | null>(null);
+  const ttsHandleRef = useRef<import('../api/tts/tts').SpeakHandle | null>(null);
   const [compareMenuMessageId, setCompareMenuMessageId] = useState<string | null>(null);
   const [showConvMenu, setShowConvMenu] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -1057,7 +1206,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     setShowSlashMenu(false);
     const currentAttachments = [...attachments];
     setAttachments([]);
-    await sendMessage(trimmed, currentAttachments, activePersonalityId || undefined, convId || undefined);
+
+    slimeAudio.playSquish();
+
+    if (isCompareMode && compareModels.length >= 2) {
+      await broadcastCompareMessage(trimmed, compareModels, convId || undefined);
+    } else {
+      await sendMessage(trimmed, currentAttachments, activePersonalityId || undefined, convId || undefined);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -1168,10 +1324,92 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     }
   };
 
+  // ---- Push-to-talk (local Whisper / browser dictation fallback) ----
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [showColonyTree, setShowColonyTree] = useState(false);
+  const dictationRef = useRef<DictationHandle | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const sttBaseInputRef = useRef('');
+
+  const sttUsesWhisper = !!(settings.sttEndpoint && settings.sttEndpoint.trim());
+
+  const handleMicPointerDown = async () => {
+    if (isRecording || isTranscribing || !activeModel) return;
+    sttBaseInputRef.current = input;
+
+    if (sttUsesWhisper) {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        setError('Speech-to-text needs microphone access (MediaRecorder) — unsupported here.');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = stream;
+        audioChunksRef.current = [];
+        const recorder = new MediaRecorder(stream);
+        recorder.ondataavailable = (e) => {
+          if (e.data.size > 0) audioChunksRef.current.push(e.data);
+        };
+        recorder.onstop = async () => {
+          mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+          mediaStreamRef.current = null;
+          const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+          if (blob.size === 0) return;
+          setIsTranscribing(true);
+          try {
+            const text = await transcribeAudioBlob(blob, resolveSttEndpoint(settings.sttEndpoint));
+            if (text) {
+              setInput(sttBaseInputRef.current ? `${sttBaseInputRef.current} ${text}` : text);
+            }
+          } catch (err) {
+            setError(`Speech-to-text failed: ${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            setIsTranscribing(false);
+          }
+        };
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setIsRecording(true);
+      } catch {
+        setError('Microphone access denied.');
+      }
+      return;
+    }
+
+    const Ctor = getBrowserSpeechRecognition();
+    if (!Ctor) {
+      setError('Speech-to-text unavailable — set a local Whisper endpoint in Settings, or use a Chromium browser.');
+      return;
+    }
+    dictationRef.current = startBrowserDictation({
+      recognition: new Ctor(),
+      onResult: (text) => {
+        setInput(sttBaseInputRef.current ? `${sttBaseInputRef.current} ${text}` : text);
+      },
+      onError: (msg) => setError(`Dictation error: ${msg}`),
+      onEnd: () => setIsRecording(false),
+    });
+    setIsRecording(true);
+  };
+
+  const handleMicPointerUp = () => {
+    if (sttUsesWhisper) {
+      if (mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop();
+      mediaRecorderRef.current = null;
+      setIsRecording(false);
+    } else if (dictationRef.current) {
+      dictationRef.current.stop();
+      dictationRef.current = null;
+    }
+  };
+
   const renderInputArea = (isCentered: boolean) => {
     return (
       <div 
-        className="chat-input-wrap relative flex flex-col p-2.5 rounded-2xl bg-black border border-slime-500/40 hover:border-slime-500/60 shadow-2xl backdrop-blur-xl transition-all duration-200 focus-within:border-slime-400 focus-within:shadow-[0_0_25px_rgba(34,197,94,0.22)]"
+        className="chat-input-wrap relative flex flex-col p-2.5 rounded-2xl bg-black border border-slime-500/40 hover:border-slime-500/60 shadow-2xl backdrop-blur-xl transition-all duration-200 focus-within:border-slime-400 focus-within:shadow-[0_0_25px_rgba(var(--accent-rgb),0.22)]"
         onDragOver={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -1518,6 +1756,27 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               )}
             </div>
 
+            {/* Push-to-talk mic button (hold to dictate) */}
+            <button
+              onPointerDown={(e) => {
+                e.preventDefault();
+                handleMicPointerDown();
+              }}
+              onPointerUp={handleMicPointerUp}
+              onPointerLeave={handleMicPointerUp}
+              disabled={!activeModel || isTranscribing}
+              title={sttUsesWhisper ? 'Hold to dictate (local Whisper)' : 'Hold to dictate'}
+              className={`p-1.5 rounded-lg transition-colors flex items-center justify-center cursor-pointer ${
+                isRecording
+                  ? 'text-red-400 bg-red-500/10 animate-pulse'
+                  : isTranscribing
+                  ? 'text-cyan-400 animate-pulse'
+                  : 'text-dark-400 hover:text-white hover:bg-dark-800'
+              }`}
+            >
+              {isTranscribing ? <Loader2 size={15} className="animate-spin" /> : <Mic size={15} />}
+            </button>
+
             {/* Loop control toggle */}
             {settings.loopEnabled && (
               <button
@@ -1544,7 +1803,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 }`}
                 title={showMarkdownPreview ? 'Edit' : 'Preview'}
               >
-                <span className="text-xs">{showMarkdownPreview ? '✏️' : '👁️'}</span>
+                <span className="text-xs flex items-center">{showMarkdownPreview ? <Pencil size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}</span>
               </button>
             )}
           </div>
@@ -1682,7 +1941,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 return (
     <div className="flex-1 flex flex-col bg-dark-900 min-w-0">
       {/* Chat Header - Sticky at top */}
-      <div className="sticky top-0 z-20 flex items-center gap-3 px-4 py-3 bg-dark-800/65 backdrop-blur-xl border-b border-dark-700/30">
+      <div className="sticky top-0 z-20 flex items-center gap-3 px-4 py-3 bg-dark-800/65 backdrop-blur-xl border-b border-dark-700/30" style={{ borderBottomColor: 'rgba(34,197,94,0.12)' }}>
         <button
             onClick={() => setIsSidebarOpen(true)}
             className="lg:hidden p-2 text-dark-500 hover:text-dark-200 hover:bg-dark-700/40 rounded-lg transition-colors focus-ring-a11y"
@@ -1704,9 +1963,20 @@ return (
                   {activeModel.name}
                 </span>
               )}
+              {hasLineage(conversations) && (
+                <button
+                  type="button"
+                  onClick={() => setShowColonyTree(true)}
+                  className="hidden sm:flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-medium bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 hover:bg-cyan-500/20 transition-colors cursor-pointer select-none"
+                  title="View conversation lineage (colony tree)"
+                >
+                  <Network size={11} />
+                  Colony
+                </button>
+              )}
             </>
           ) : (
-            <span className="text-xs font-bold text-slime-400 tracking-wider select-none uppercase">
+            <span className="text-xs font-bold tracking-wider select-none uppercase" style={{ color: 'var(--accent-color, #22c55e)' }}>
               Slime AI Agent
             </span>
           )}
@@ -2076,6 +2346,19 @@ return (
         )}
       </div>
 
+      {/* Colony Tree — conversation lineage overlay */}
+      {showColonyTree && (
+        <ColonyTreeView
+          conversations={conversations}
+          activeConversationId={activeConversationId}
+          onSelect={(id) => {
+            setActiveConversation(id);
+            setShowColonyTree(false);
+          }}
+          onClose={() => setShowColonyTree(false)}
+        />
+      )}
+
       {/* Messages Area */}
       <div ref={scrollRef} className="flex-1 overflow-y-auto min-h-0 relative scroll-smooth">
         {/* Active Top Status */}
@@ -2089,15 +2372,15 @@ return (
         )}
         {!activeConversation || activeConversation.messages.length === 0 ? (
           /* Empty State - Modern premium centered greeting and input area */
-          <div className="flex flex-col items-center justify-center h-full px-4 text-center max-w-2xl mx-auto py-12">
-            <div className="mb-6 p-4 rounded-3xl bg-slime-500/10 border border-slime-500/20 shadow-xl shadow-slime-500/5 select-none">
-              <Sparkles size={38} className="text-slime-400" />
+          <div className="flex flex-col items-center justify-center min-h-full px-4 text-center max-w-2xl mx-auto py-8 pt-16 pb-12 sm:pt-20 sm:pb-16">
+            <div className="mb-4 relative">
+              <SlimeCompanion size="lg" mood={companionMood} bubblePlacement="auto" />
             </div>
-            <h1 className="text-4xl font-bold tracking-tight text-white mb-2 select-none">
-              What can I help you build today?
+            <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-white mb-2 select-none font-display">
+              What can I synthesize for you?
             </h1>
-            <p className="text-dark-400 max-w-md mb-8 text-sm select-none">
-              Type a prompt, attach files, or choose a mode to start coding.
+            <p className="text-dark-400 max-w-md mb-6 text-xs sm:text-sm select-none font-mono">
+              Cybernetic Bio-Vault Intelligence & Autonomous Orchestration
             </p>
 
             {/* Centered Input Box */}
@@ -2188,7 +2471,7 @@ return (
                   </div>
                   <div className="flex-1 min-w-0">
                     <p className="text-sm font-semibold text-white flex items-center gap-2">
-                      <span className="text-violet-300">🔍 Web Search:</span> 
+                      <span className="text-violet-300 flex items-center gap-1"><Search size={14} aria-hidden="true" /> Web Search:</span>
                       <span className="text-white">"{pendingWebSearch}"</span>
                     </p>
                     <p className="text-xs text-gray-400 mt-1">
@@ -2269,7 +2552,9 @@ return (
                     const hasCodeBlocks = !isUser && message.assistantSidebar?.coding?.blocks && message.assistantSidebar.coding.blocks.length > 0;
                     const isEditing = editingMessageId === message.id;
 
-                    const shouldRenderBubble = hasContent || hasAttachments || hasCodeBlocks || isEditing;
+                    // Failed assistant turns have empty content; still render
+                    // them so the error (and retry) is visible in the chat.
+                    const shouldRenderBubble = hasContent || hasAttachments || hasCodeBlocks || isEditing || (!isUser && !!message.error);
 
                     return (
                       <div
@@ -2467,7 +2752,27 @@ return (
                                            <ThinkingSidebar content={message.assistantSidebar.thinking} />
                                          )}
 
-                                         {message.isStreaming && !message.content && !message.assistantSidebar?.thinking ? (
+                                         {message.error ? (
+                                           <div className="w-full my-1 rounded-xl border border-red-500/30 bg-red-950/20 overflow-hidden">
+                                             <div className="flex items-start gap-3 px-4 py-3">
+                                               <SlimeDoodle variant="glitch" size={52} className="shrink-0 mt-0.5" />
+                                               <div className="min-w-0 flex-1">
+                                                 <div className="text-xs font-semibold text-red-300 mb-1">
+                                                   Response failed
+                                                 </div>
+                                                 <div className="text-xs text-red-200/80 font-mono break-words">
+                                                   {message.error}
+                                                 </div>
+                                                 <button
+                                                   onClick={retryLastMessage}
+                                                   className="mt-2.5 flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono font-bold bg-slime-500 text-dark-950 hover:bg-slime-400 active:scale-95 transition-all cursor-pointer"
+                                                 >
+                                                   <RotateCcw size={12} /> Retry
+                                                 </button>
+                                               </div>
+                                             </div>
+                                           </div>
+                                         ) : message.isStreaming && !message.content && !message.assistantSidebar?.thinking ? (
                                            <div className="py-4">
                                              <AITextLoading
                                                activeBlock={message.assistantSidebar?.activeBlock}
@@ -2502,27 +2807,45 @@ return (
                                              </button>
                                              
                                               {/* Listen Button (TTS) */}
-                                              <button
-                                                onClick={() => toggleSpeak(message.id, message.content)}
-                                                className={`flex items-center gap-1 transition-colors btn-press animate-msg-appear ${
-                                                  speakingMessageId === message.id
-                                                    ? 'text-slime-400'
-                                                    : 'hover:text-dark-200'
-                                                }`}
-                                                title={speakingMessageId === message.id ? 'Stop reading' : 'Read aloud'}
-                                              >
-                                                {speakingMessageId === message.id ? (
-                                                  <>
-                                                    <Square size={12} />
-                                                    <span>Stop</span>
-                                                  </>
-                                                ) : (
-                                                  <>
-                                                    <Volume2 size={12} />
-                                                    <span>Listen</span>
-                                                  </>
-                                                )}
-                                              </button>
+                                               {speakingMessageId === message.id ? (
+                                                 <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-slime-950/40 border border-slime-500/30 animate-msg-appear">
+                                                   <span className="flex items-end gap-0.5 h-3 px-0.5">
+                                                     <span className={`w-0.5 h-3 bg-slime-400 rounded-full ${isSpeakingPaused ? '' : 'animate-pulse'}`} />
+                                                     <span className={`w-0.5 h-2 bg-slime-400 rounded-full ${isSpeakingPaused ? '' : 'animate-pulse [animation-delay:150ms]'}`} />
+                                                     <span className={`w-0.5 h-3 bg-slime-400 rounded-full ${isSpeakingPaused ? '' : 'animate-pulse [animation-delay:300ms]'}`} />
+                                                   </span>
+                                                   {speechChunkInfo && (
+                                                     <span className="text-[10px] font-mono text-slime-400 font-medium">
+                                                       {speechChunkInfo.current}/{speechChunkInfo.total}
+                                                     </span>
+                                                   )}
+                                                   <button
+                                                     onClick={pauseResumeSpeak}
+                                                     className="flex items-center gap-1 text-[11px] text-slime-400 hover:text-slime-300 transition-colors btn-press cursor-pointer px-1 py-0.5 rounded hover:bg-slime-500/20"
+                                                     title={isSpeakingPaused ? 'Resume reading' : 'Pause reading'}
+                                                   >
+                                                     {isSpeakingPaused ? <Play size={11} /> : <Pause size={11} />}
+                                                     <span>{isSpeakingPaused ? 'Resume' : 'Pause'}</span>
+                                                   </button>
+                                                   <button
+                                                     onClick={() => toggleSpeak(message.id, message.content)}
+                                                     className="flex items-center gap-1 text-[11px] text-red-400 hover:text-red-300 transition-colors btn-press cursor-pointer px-1 py-0.5 rounded hover:bg-red-500/20"
+                                                     title="Stop reading"
+                                                   >
+                                                     <Square size={11} />
+                                                     <span>Stop</span>
+                                                   </button>
+                                                 </div>
+                                               ) : (
+                                                 <button
+                                                   onClick={() => toggleSpeak(message.id, message.content)}
+                                                   className="flex items-center gap-1 hover:text-dark-200 transition-colors btn-press animate-msg-appear cursor-pointer"
+                                                   title="Read aloud"
+                                                 >
+                                                   <Volume2 size={12} />
+                                                   <span>Listen</span>
+                                                 </button>
+                                               )}
 
                                               {/* Regenerate Button */}
                                              <button

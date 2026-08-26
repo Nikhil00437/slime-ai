@@ -167,19 +167,8 @@ export function getVaultSupportMessage(): string {
  * Get browser icon based on type
  */
 export function getBrowserIcon(): string {
-  const browser = detectBrowserType();
-
-  const icons: Record<BrowserType, string> = {
-    chrome: '🔵',
-    brave: '🦁',
-    edge: '🌐',
-    opera: '🔴',
-    firefox: '🦊',
-    safari: '🧭',
-    unknown: '❓',
-  };
-
-  return icons[browser];
+  // Returns the browser type key; render with <BrowserIcon type={...} /> from components/Icon
+  return detectBrowserType();
 }
 
 /**

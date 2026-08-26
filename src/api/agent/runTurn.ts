@@ -60,6 +60,7 @@ export interface AssistantMessageDraft {
   isStreaming: boolean;
   responseTime?: number;
   usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+  error?: string;
 }
 
 export interface ToolResultMessage {
@@ -433,21 +434,19 @@ export async function runTurn(
     if (attemptFailed && lastError) {
       const isRetryable = deps.retry.isRetryableError(lastError, retryConfig);
       if (!isRetryable || attempt >= maxRetries) {
+        // Write the failure onto the in-flight assistant message so it is
+        // visible in the chat panel (not just the transient global toast),
+        // and clear its streaming flag so persistence and the UI unstick.
+        deps.emitter.patchAssistantMessage({
+          id: input.assistantMessageId,
+          isStreaming: false,
+          error: lastError,
+        });
         deps.emitter.setError(lastError);
         deps.emitter.setLoading(false);
         return { finished: false, loopCount: input.loopCount };
       }
     }
-  }
-
-  if (lastError && !assistantResponseContent) {
-    deps.emitter.patchAssistantMessage({
-      content: `⚠️ Stream request failed after retries (10s inactivity limit). Error: ${lastError}`,
-      isStreaming: false,
-    });
-    deps.emitter.setError(lastError);
-    deps.emitter.setLoading(false);
-    return { finished: false, loopCount: input.loopCount };
   }
 
   return { finished: true, loopCount: input.loopCount };
@@ -553,6 +552,20 @@ async function executeToolCallsAndRecurse(
           id: deps.generateId(),
           role: 'tool' as const,
           content: typeof res === 'string' ? res : JSON.stringify(res),
+          model: input.modelId,
+          provider: input.modelProvider,
+          timestamp: Date.now(),
+          toolCallId: tc.id,
+        };
+      } catch (err) {
+        // Surface tool failures as tool-result messages so the model (and the
+        // user, via the tool output UI) can see what happened instead of the
+        // rejection vanishing as an unhandled promise.
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          id: deps.generateId(),
+          role: 'tool' as const,
+          content: `[tool error] ${tc.function.name} failed: ${message}`,
           model: input.modelId,
           provider: input.modelProvider,
           timestamp: Date.now(),

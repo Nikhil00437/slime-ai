@@ -28,6 +28,7 @@ import {
   X,
   BookOpen,
   Database,
+  Lock,
 } from "lucide-react";
 import { useAppContext } from "../store/AppContext";
 import { useSettings } from "../store/SettingsContext";
@@ -1690,7 +1691,7 @@ function WebScraper() {
                           : "bg-slate-800/30 text-slate-600 cursor-not-allowed opacity-50"
                       }`}
                     >
-                      Crawl4AI {isCrawl4AIAvailable ? "✓" : "🔒"}
+                      Crawl4AI {isCrawl4AIAvailable ? "✓" : <Lock size={14} aria-hidden />}
                     </button>
                     <button
                       onClick={() => setScrapeMethod("firecrawl")}
@@ -1740,7 +1741,7 @@ function WebScraper() {
                   </button>
                   {providerOverrides.searchEndpoint && (
                     <span className="text-[10px] text-amber-500 font-mono" title="Using custom endpoint">
-                      ⚡ Custom endpoint
+                      <Zap size={14} className="inline-block" aria-hidden /> Custom endpoint
                     </span>
                   )}
                 </div>

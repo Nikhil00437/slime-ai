@@ -75,6 +75,9 @@ export function VaultProvider({ children, initialVaultState }: { children: React
             isFallbackMode: false,
           }));
           console.log('[VaultContext] Auto-restored Obsidian vault handle:', name);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('slime:vault-changed'));
+          }
         }
         await refreshVaultRegistry();
       } catch (err) {
@@ -129,6 +132,10 @@ export function VaultProvider({ children, initialVaultState }: { children: React
       }));
       await refreshVaultRegistry();
 
+      if (connected && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('slime:vault-changed'));
+      }
+
       return connected;
     } catch (err) {
       console.error('[VaultContext] connectVault failed:', err);
@@ -147,6 +154,9 @@ export function VaultProvider({ children, initialVaultState }: { children: React
         lastSyncTime: Date.now(),
       }));
       await refreshVaultRegistry();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('slime:vault-changed'));
+      }
     }
     return ok;
   }, [refreshVaultRegistry]);

@@ -48,6 +48,15 @@ const api = {
     ipcRenderer.on('menu:new-chat', cb);
   },
 
+  // Window controls (custom title bar)
+  minimizeWindow: (): void => ipcRenderer.send(IPC.WINDOW_MINIMIZE),
+  toggleMaximizeWindow: (): void => ipcRenderer.send(IPC.WINDOW_MAXIMIZE_TOGGLE),
+  closeWindow: (): void => ipcRenderer.send(IPC.WINDOW_CLOSE),
+  isWindowMaximized: (): Promise<boolean> => ipcRenderer.invoke(IPC.WINDOW_IS_MAXIMIZED),
+  onWindowMaximizedChanged: (cb: (maximized: boolean) => void): void => {
+    ipcRenderer.on(IPC.WINDOW_MAXIMIZED_CHANGED, (_e, maximized: boolean) => cb(maximized));
+  },
+
   // Subscriptions (main -> renderer)
   onVaultStatus: (cb: (status: unknown) => void): void => {
     ipcRenderer.on(IPC.VAULT_STATUS, (_e, status) => cb(status));

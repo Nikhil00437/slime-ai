@@ -44,21 +44,22 @@ export const MODEL_PRICING: Record<string, { input: number; output: number }> = 
 const DEFAULT_PRICING = { input: 0.001, output: 0.002 };
 
 export function getModelPricing(provider: ProviderType, modelId: string): { input: number; output: number } {
+  // Local models have no cost
+  if (provider === 'ollama' || provider === 'lmstudio') {
+    return { input: 0, output: 0 };
+  }
+
   // Check exact match first
   if (MODEL_PRICING[modelId]) {
     return MODEL_PRICING[modelId];
   }
 
-  // Check prefix match for known model families
-  for (const [key, pricing] of Object.entries(MODEL_PRICING)) {
-    if (modelId.includes(key) || key.includes(modelId.split('-')[0])) {
-      return pricing;
+  // Check longest substring/prefix match for known model families
+  const sortedKeys = Object.keys(MODEL_PRICING).sort((a, b) => b.length - a.length);
+  for (const key of sortedKeys) {
+    if (modelId.includes(key)) {
+      return MODEL_PRICING[key];
     }
-  }
-
-  // Local models have no cost
-  if (provider === 'ollama' || provider === 'lmstudio') {
-    return { input: 0, output: 0 };
   }
 
   // Default for unknown cloud models

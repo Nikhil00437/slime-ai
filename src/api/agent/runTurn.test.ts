@@ -384,6 +384,39 @@ describe('runTurn — retry', () => {
     const errorEvent = emitter.events.find((e) => e.kind === 'setError' && (e.payload as string | null) !== null);
     expect(errorEvent).toBeDefined();
   });
+
+  it('patches the failure onto the assistant message so the chat panel can render it', async () => {
+    const fail = makeFakeStream({ syncThrow: new Error('invalid api key') });
+    const emitter = makeRecorder();
+    const deps: RunTurnDeps = {
+      streamChat: fail.fn,
+      executeTool: vi.fn(),
+      retry: {
+        getRetryConfig: () => ({ ...baseRetry, maxRetries: 3, retryableErrors: [500] }),
+        isRetryableError: () => false,
+        calculateRetryDelay: () => 0,
+      },
+      emitter,
+      generateId: idGen,
+      memory: noopMemory,
+    };
+
+    const result = await runTurn(baseInput, deps);
+
+    expect(result.finished).toBe(false);
+    const errorPatch = emitter.events
+      .filter((e) => e.kind === 'patchAssistantMessage')
+      .map((e) => e.payload as Partial<AssistantMessageDraft>)
+      .find((p) => p.error !== undefined);
+    // The in-flight message must carry the error, target the right message id,
+    // and clear isStreaming so persistence and the UI unstick.
+    expect(errorPatch).toMatchObject({
+      id: 'msg-1',
+      isStreaming: false,
+      error: 'invalid api key',
+    });
+    expect(emitter.events.some((e) => e.kind === 'setLoading' && e.payload === false)).toBe(true);
+  });
 });
 
 describe('runTurn — memory extraction', () => {
@@ -590,7 +623,7 @@ describe('runTurn — tool leveling', () => {
     expect(recordLeveling).toHaveBeenCalledWith('calculate', true);
   });
 
-  it('records a failed tool call when executeTool throws', async () => {
+  it('records a failed tool call when executeTool throws and surfaces a [tool error] result', async () => {
     const stream = makeFakeStream({
       chunks: ['ok'],
       toolCallDeltas: [
@@ -616,18 +649,16 @@ describe('runTurn — tool leveling', () => {
       recordLeveling,
     };
 
-    // The runTurn will throw out, but we want to verify the leveling
-    // was recorded before the throw. The current implementation puts
-    // the throw inside Promise.all which means a single failed tool
-    // rejects the whole batch. That's fine — the test just wraps in
-    // try/catch.
-    try {
-      await runTurn(baseInput, deps);
-    } catch {
-      // expected
-    }
+    // The failure must not reject the whole turn: it becomes a tool-result
+    // message the model and the tool-output UI can both see.
+    const result = await runTurn(baseInput, deps);
 
     expect(recordLeveling).toHaveBeenCalledWith('calculate', false);
+    expect(result.finished).toBe(true);
+    const toolResults = emitter.events
+      .filter((e) => e.kind === 'appendToolResult')
+      .flatMap((e) => e.payload as ToolResultMessage[]);
+    expect(toolResults.some((r) => r.content.includes('[tool error] calculate failed: boom'))).toBe(true);
   });
 
   it('does not record leveling for tools the user denied', async () => {

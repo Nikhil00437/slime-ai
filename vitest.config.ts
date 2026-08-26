@@ -8,7 +8,7 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
-    include: ['src/**/*.{test,spec}.{js,ts,jsx,tsx}', 'electron/**/*.{test,spec}.{js,ts}'],
+    include: ['src/**/*.{test,spec}.{js,ts,jsx,tsx}', 'electron/**/*.{test,spec}.{js,ts}', 'test-e2e/**/*.{test,spec}.{js,ts}'],
     exclude: ['**/node_modules/**', '**/dist/**', 'electron/out/**'],
     coverage: {
       provider: 'v8',

@@ -132,4 +132,50 @@ describe('speakText', () => {
     expect(synth.cancel).toHaveBeenCalled();
     expect(onDone).not.toHaveBeenCalled();
   });
+
+  it('supports pause(), resume(), and isPaused() on the handle', () => {
+    const pauseSpy = vi.fn();
+    const resumeSpy = vi.fn();
+    const synth: SpeechSynthesisLike = {
+      speak: vi.fn(),
+      cancel: vi.fn(),
+      pause: pauseSpy,
+      resume: resumeSpy,
+      getVoices: () => [],
+    };
+    const handle = speakText('Testing audio controls.', {}, { synthesis: synth });
+    expect(handle.isPaused()).toBe(false);
+
+    handle.pause();
+    expect(pauseSpy).toHaveBeenCalledTimes(1);
+    expect(handle.isPaused()).toBe(true);
+
+    handle.resume();
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(handle.isPaused()).toBe(false);
+  });
+
+  it('matches voice by explicit voiceName when provided', () => {
+    const synth = makeSynth([
+      { name: 'Generic Voice', lang: 'en-US', default: true },
+      { name: 'Special Neural Voice', lang: 'en-US', default: false },
+    ]);
+    speakText('Hello with custom voice.', { voiceName: 'Special Neural Voice' }, { synthesis: synth });
+    expect(synth.spoken[0]?.voice?.name).toBe('Special Neural Voice');
+  });
+
+  it('fires onChunkStart for each chunk played', () => {
+    let startHandler: (() => void) | undefined;
+    const synth: SpeechSynthesisLike = {
+      speak: (_u, h) => {
+        startHandler = h.onstart;
+      },
+      cancel: vi.fn(),
+      getVoices: () => [],
+    };
+    const onChunkStart = vi.fn();
+    speakText('First chunk.', { onChunkStart }, { synthesis: synth });
+    startHandler?.();
+    expect(onChunkStart).toHaveBeenCalledWith(1, 1);
+  });
 });

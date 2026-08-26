@@ -8,7 +8,7 @@ import {
   exportAnalyticsJson,
 } from '../lib/analyticsStore';
 
-interface AnalyticsContextType {
+export interface AnalyticsContextType {
   timeRange: TimeRange;
   setTimeRange: (range: TimeRange) => void;
   selectedProvider: string;

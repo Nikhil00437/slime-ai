@@ -4,6 +4,7 @@ import { AppProvider as LegacyAppProvider } from './store/AppContext';
 import { useSettings } from './store/SettingsContext';
 import { Sidebar } from './components/Sidebar';
 import { ChatPanel } from './components/ChatPanel';
+import { TitleBar } from './components/TitleBar';
 import { CommandPalette, useCommandPalette } from './components/CommandPalette';
 import { HelpPalette, useHelpPalette } from './components/HelpPalette';
 import { MessageSquare, Command, HelpCircle, Bug, Loader2, BarChart3, Database, BookOpen, AlertTriangle } from 'lucide-react';
@@ -19,6 +20,8 @@ const MemoryPanel = lazy(() => import('./components/MemoryPanel').then(m => ({ d
 const RagPanel = lazy(() => import('./components/RagPanel').then(m => ({ default: m.RagPanel })));
 const DashboardPanel = lazy(() => import('./components/DashboardPanel').then(m => ({ default: m.DashboardPanel })));
 import NotFound from './components/NotFound';
+import { SlimeBackground } from './components/SlimeBackground';
+import { applyThemeAccent } from './utils/theme';
 
 // Loading fallback component
 function ComponentLoader() {
@@ -76,52 +79,62 @@ function FeatureError({ name, onRetry, onGoHome }: FeatureErrorProps) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 function AmbientBackground() {
+  const { settings } = useSettings();
+  const isLight = settings?.themeMode === 'light';
   return (
     <div className="fixed inset-0 pointer-events-none overflow-hidden" style={{ zIndex: 0 }}>
-      <div
-        className="absolute rounded-full"
-        style={{
-          width: 500, height: 500,
-          background: "#22c55e",
-          opacity: 0.06,
-          filter: "blur(130px)",
-          top: -150, left: -100,
-          animation: "orbFloat1 25s ease-in-out infinite",
-        }}
-      />
-      <div
-        className="absolute rounded-full"
-        style={{
-          width: 450, height: 450,
-          background: "#06b6d4",
-          opacity: 0.05,
-          filter: "blur(120px)",
-          bottom: -100, right: -80,
-          animation: "orbFloat2 30s ease-in-out infinite",
-        }}
-      />
-      <div
-        className="absolute rounded-full"
-        style={{
-          width: 300, height: 300,
-          background: "#8b5cf6",
-          opacity: 0.035,
-          filter: "blur(100px)",
-          top: "40%", right: "25%",
-          animation: "orbFloat1 20s ease-in-out infinite reverse",
-        }}
-      />
+      <SlimeBackground />
+      {!isLight && (
+        <>
+          <div
+            className="absolute rounded-full"
+            style={{
+              width: 500, height: 500,
+              background: settings?.accentColor || "#22c55e",
+              opacity: 0.05,
+              filter: "blur(130px)",
+              top: -150, left: -100,
+              animation: "orbFloat1 25s ease-in-out infinite",
+            }}
+          />
+          <div
+            className="absolute rounded-full"
+            style={{
+              width: 450, height: 450,
+              background: "#06b6d4",
+              opacity: 0.04,
+              filter: "blur(120px)",
+              bottom: -100, right: -80,
+              animation: "orbFloat2 30s ease-in-out infinite",
+            }}
+          />
+        </>
+      )}
     </div>
   );
 }
 
 type Tab = 'chat' | 'dashboard' | 'scraper' | 'memory' | 'settings' | '404';
 
+/** Convert a hex color (#rrggbb) to an "r, g, b" string for use in rgba(). */
+function hexToRgb(hex: string): string {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3
+    ? clean.split('').map(c => c + c).join('')
+    : clean;
+  const num = parseInt(full, 16);
+  if (Number.isNaN(num)) return '34, 197, 94';
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `${r}, ${g}, ${b}`;
+}
+
 function AppContent() {
   // PR7: error/loading/pendingWebSearch live on the focused
   // SettingsContext (the one mounted by the composed AppProvider
   // from `src/store/index.tsx`).
-  const { error, setError, isLoading, pendingWebSearch, setPendingWebSearch } = useSettings();
+  const { error, setError, isLoading, pendingWebSearch, setPendingWebSearch, settings } = useSettings();
   const [showError, setShowError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('chat');
   const [retryKey, setRetryKey] = useState(0);
@@ -185,58 +198,72 @@ function AppContent() {
     }
   }, [error, setError]);
 
+  // Apply theme / accent color via dynamic CSS variables across the entire DOM.
+  useEffect(() => {
+    applyThemeAccent(settings.accentColor || '#22c55e');
+    document.documentElement.setAttribute('data-theme', settings.themeMode || 'dark');
+  }, [settings.accentColor, settings.themeMode]);
+
   return (
-    <div className="h-screen flex overflow-hidden relative bg-black">
+    <div className="h-screen flex flex-col overflow-hidden relative bg-black">
       <AmbientBackground />
-      <Sidebar activeTab={tab} onTabChange={setTab} />
+      <TitleBar />
 
-      <div className="flex flex-col flex-1 min-w-0">
+      <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+        <Sidebar activeTab={tab} onTabChange={setTab} />
 
-        <div className="flex-1 min-h-0 overflow-y-auto scroll-smooth">
-          <div
-            key={tab}
-            className="animate-fade-in"
-            style={{ animationDuration: '200ms' }}
-          >
-            {tab === 'chat' ? (
-              <ErrorBoundary key={retryKey} fallback={<FeatureError name="Chat" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
-                <ChatPanel
-                  onOpenScraper={() => setTab('scraper')}
-                />
-              </ErrorBoundary>
-            ) : tab === 'dashboard' ? (
-              <Suspense fallback={<ComponentLoader />}>
-                <ErrorBoundary key={retryKey} fallback={<FeatureError name="Dashboard" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
-                  <DashboardPanel />
+        <div className="flex flex-col flex-1 min-w-0">
+          <div className="flex-1 min-h-0 overflow-y-auto scroll-smooth">
+            <div
+              key={tab}
+              className="animate-fade-in"
+              style={{ animationDuration: '200ms' }}
+            >
+              {tab === 'chat' ? (
+                <ErrorBoundary key={retryKey} fallback={<FeatureError name="Chat" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
+                  <ChatPanel
+                    onOpenScraper={() => setTab('scraper')}
+                  />
                 </ErrorBoundary>
-              </Suspense>
-            ) : tab === 'scraper' ? (
-              <Suspense fallback={<ComponentLoader />}>
-                <ErrorBoundary key={retryKey} fallback={<FeatureError name="Web Scraper" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
-                  <WebScraper />
-                </ErrorBoundary>
-              </Suspense>
-            ) : tab === 'memory' ? (
-              <Suspense fallback={<ComponentLoader />}>
-                <ErrorBoundary key={retryKey} fallback={<FeatureError name="Memory Panel" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
-                  <MemoryPanel onClose={() => setTab('chat')} />
-                </ErrorBoundary>
-              </Suspense>
-            ) : tab === 'settings' ? (
-              <Suspense fallback={<ComponentLoader />}>
-                <ErrorBoundary key={retryKey} fallback={<FeatureError name="Settings" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
-                  <SettingsPanel onBack={() => setTab('chat')} />
-                </ErrorBoundary>
-              </Suspense>
-            ) : (
-              <NotFound onGoHome={() => setTab('chat')} onNavigate={setTab} />
-            )}
+              ) : tab === 'dashboard' ? (
+                <Suspense fallback={<ComponentLoader />}>
+                  <ErrorBoundary key={retryKey} fallback={<FeatureError name="Dashboard" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
+                    <DashboardPanel />
+                  </ErrorBoundary>
+                </Suspense>
+              ) : tab === 'scraper' ? (
+                <Suspense fallback={<ComponentLoader />}>
+                  <ErrorBoundary key={retryKey} fallback={<FeatureError name="Web Scraper" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
+                    <WebScraper />
+                  </ErrorBoundary>
+                </Suspense>
+              ) : tab === 'memory' ? (
+                <Suspense fallback={<ComponentLoader />}>
+                  <ErrorBoundary key={retryKey} fallback={<FeatureError name="Memory Panel" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
+                    <MemoryPanel onClose={() => setTab('chat')} isWorkbench={true} variant="workbench" />
+                  </ErrorBoundary>
+                </Suspense>
+              ) : tab === 'settings' ? (
+                <Suspense fallback={<ComponentLoader />}>
+                  <ErrorBoundary key={retryKey} fallback={<FeatureError name="Settings" onRetry={handleRetry} onGoHome={() => setTab('chat')} />}>
+                    <SettingsPanel onBack={() => setTab('chat')} />
+                  </ErrorBoundary>
+                </Suspense>
+              ) : (
+                <NotFound onGoHome={() => setTab('chat')} onNavigate={setTab} />
+              )}
+            </div>
           </div>
         </div>
       </div>
 
       {/* Command Palette */}
-      <CommandPalette isOpen={isCommandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} onOpenWebScraper={openWebScraper} />
+      <CommandPalette
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onOpenWebScraper={openWebScraper}
+        onNavigate={(newTab) => setTab(newTab as any)}
+      />
 
       {/* Help Palette */}
       <HelpPalette isOpen={isHelpOpen} onClose={() => setHelpOpen(false)} />

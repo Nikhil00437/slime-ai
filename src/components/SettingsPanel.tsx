@@ -5,13 +5,14 @@ import { useSettings } from '../store/SettingsContext';
 import { useVault } from '../store/VaultContext';
 import { loadConversationsFromVault } from '../api/vault';
 import { useTools } from '../store/ToolContext';
-import { RotateCw, Cpu, Bot, Globe, Eye, EyeOff, ArrowLeft, FolderOpen, RefreshCw, Link, Unlink, Brain, Settings, Wrench, CheckSquare, Square, ChevronRight, Server, Zap } from 'lucide-react';
+import { RotateCw, Cpu, Bot, Globe, Eye, EyeOff, ArrowLeft, FolderOpen, RefreshCw, Link, Unlink, Brain, Settings, Wrench, CheckSquare, Square, ChevronRight, Server, Zap, Volume2, VolumeX, Play, Pause } from 'lucide-react';
 import { TOOL_SETTINGS } from '../types';
 import { VaultBrowserStatus } from './VaultBrowserStatus';
 import { VaultMigrationTool } from './VaultMigrationTool';
 import { ToolLevelCard } from './ToolLevelCard';
 import { diagnoseVault, VaultDiagnostics } from '../api/vault';
-import { Stethoscope, CheckCircle, AlertTriangle } from 'lucide-react';
+import { Stethoscope, CheckCircle, AlertTriangle, Sparkles, Music, Mic } from 'lucide-react';
+import { slimeAudio } from '../utils/slimeAudio';
 
 // Helper components for tool settings
 const WebToolItem = ({ toolName }: { toolName: string }) => {
@@ -67,7 +68,7 @@ const ToolSettingsItem = ({ toolName }: { toolName: string }) => {
   );
 };
 
-type SettingsSectionId = 'vault' | 'memory' | 'providers' | 'web' | 'tools' | 'chat';
+type SettingsSectionId = 'vault' | 'memory' | 'providers' | 'web' | 'tools' | 'chat' | 'voice';
 
 interface SectionDef {
   id: SettingsSectionId;
@@ -84,6 +85,7 @@ const SECTIONS: SectionDef[] = [
   { id: 'web', label: 'Web Search & Scrapers', icon: <Globe size={18} />, color: 'text-cyan-400', desc: 'Search engines & web crawler APIs' },
   { id: 'tools', label: 'Tools & Mastery', icon: <Wrench size={18} />, color: 'text-emerald-400', desc: 'Agent capabilities & tool levels' },
   { id: 'chat', label: 'Chat & Preferences', icon: <Settings size={18} />, color: 'text-blue-400', desc: 'System prompt & execution params' },
+  { id: 'voice', label: 'Voice & Audio (TTS)', icon: <Volume2 size={18} />, color: 'text-amber-400', desc: 'Speech synthesis, rate, pitch & readback' },
 ];
 
 export const SettingsPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
@@ -118,6 +120,57 @@ export const SettingsPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [memoryText, setMemoryText] = useState<string>(
     userMemory?.facts?.join('\n') || ''
   );
+
+  const [voices, setVoices] = useState<Array<{ name: string; lang: string; default: boolean }>>([]);
+  const [isPlayingSample, setIsPlayingSample] = useState(false);
+  const sampleHandleRef = React.useRef<{ cancel: () => void } | null>(null);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const updateVoices = () => {
+      const avail = window.speechSynthesis.getVoices().map((v) => ({
+        name: v.name,
+        lang: v.lang,
+        default: v.default,
+      }));
+      setVoices(avail);
+    };
+    updateVoices();
+    window.speechSynthesis.onvoiceschanged = updateVoices;
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.onvoiceschanged = null;
+      }
+      sampleHandleRef.current?.cancel();
+    };
+  }, []);
+
+  const handlePlaySample = () => {
+    if (isPlayingSample) {
+      sampleHandleRef.current?.cancel();
+      sampleHandleRef.current = null;
+      setIsPlayingSample(false);
+      return;
+    }
+    void import('../api/tts/tts').then((tts) => {
+      if (!tts.isSpeechSynthesisSupported()) return;
+      const handle = tts.speakText(
+        'Greetings! I am Slime-AI, your privacy-focused assistant. Text to speech engine is working properly.',
+        {
+          rate: settings.ttsRate ?? 1.0,
+          pitch: settings.ttsPitch ?? 1.0,
+          voiceName: settings.ttsVoice,
+          onDone: () => {
+            sampleHandleRef.current = null;
+            setIsPlayingSample(false);
+          },
+        },
+        tts.createBrowserTtsDeps()
+      );
+      sampleHandleRef.current = handle;
+      setIsPlayingSample(true);
+    });
+  };
 
   React.useEffect(() => {
     if (userMemory?.facts) {
@@ -1030,6 +1083,85 @@ export const SettingsPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                   />
                 </button>
               </div>
+
+              {/* ── Appearance / Theme ─────────────────────────────── */}
+              <div className="pt-2 border-t border-dark-800 space-y-4">
+                <div>
+                  <label className="text-sm text-white font-medium mb-2 block">Accent Color</label>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {['#22c55e', '#06b6d4', '#8b5cf6', '#f59e0b', '#ef4444', '#3b82f6', '#ec4899', '#14b8a6'].map((color) => (
+                      <button
+                        key={color}
+                        onClick={() => setSettings((prev) => ({ ...prev, accentColor: color }))}
+                        className={`w-7 h-7 rounded-full transition-all cursor-pointer border-2 ${
+                          (settings.accentColor || '#22c55e') === color
+                            ? 'border-white scale-110 shadow-lg'
+                            : 'border-transparent hover:scale-105'
+                        }`}
+                        style={{ backgroundColor: color }}
+                        title={color}
+                        aria-label={`Set accent color ${color}`}
+                      />
+                    ))}
+                    <label className="relative w-7 h-7 rounded-full overflow-hidden cursor-pointer border-2 border-dark-600 hover:border-dark-400 transition-colors" title="Custom color">
+                      <input
+                        type="color"
+                        value={settings.accentColor || '#22c55e'}
+                        onChange={(e) => setSettings((prev) => ({ ...prev, accentColor: e.target.value }))}
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      />
+                      <div className="w-full h-full" style={{ background: 'conic-gradient(red, yellow, lime, cyan, blue, magenta, red)' }} />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-white font-medium">Theme Mode</span>
+                  <div className="flex items-center gap-1 bg-dark-900 border border-dark-700 rounded-lg p-0.5">
+                    <button
+                      onClick={() => setSettings((prev) => ({ ...prev, themeMode: 'dark' }))}
+                      className={`px-3 py-1 text-xs rounded-md transition-colors cursor-pointer ${
+                        (settings.themeMode || 'dark') === 'dark'
+                          ? 'bg-slime-500/20 text-slime-400 font-semibold'
+                          : 'text-dark-400 hover:text-dark-200'
+                      }`}
+                    >
+                      Dark
+                    </button>
+                    <button
+                      onClick={() => setSettings((prev) => ({ ...prev, themeMode: 'light' }))}
+                      className={`px-3 py-1 text-xs rounded-md transition-colors cursor-pointer ${
+                        (settings.themeMode || 'dark') === 'light'
+                          ? 'bg-slime-500/20 text-slime-400 font-semibold'
+                          : 'text-dark-400 hover:text-dark-200'
+                      }`}
+                    >
+                      Light
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-white font-medium">Show Title Bar Brand</span>
+                  <button
+                    onClick={() =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        showTitleBarBrand: !(prev.showTitleBarBrand ?? true),
+                      }))
+                    }
+                    className={`w-10 h-5 rounded-full transition-colors cursor-pointer ${
+                      (settings.showTitleBarBrand ?? true) ? 'bg-slime-600' : 'bg-dark-800'
+                    }`}
+                  >
+                    <div
+                      className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                        (settings.showTitleBarBrand ?? true) ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
             </div>
 
             {/* Danger Zone */}
@@ -1045,6 +1177,245 @@ export const SettingsPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
               >
                 Clear All Conversations
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 7: VOICE & AUDIO (TTS) */}
+        {activeSection === 'voice' && (
+          <div className="space-y-5 animate-fade-in">
+            <div className="bg-black rounded-2xl border border-dark-800 p-5 space-y-5 shadow-xl">
+              <div className="flex items-center justify-between pb-3 border-b border-dark-800">
+                <div className="flex items-center gap-2">
+                  <Volume2 size={16} className="text-amber-400" />
+                  <span className="text-sm font-semibold text-white">Speech Synthesis (TTS)</span>
+                </div>
+                <span className="text-xs text-dark-500 font-mono">
+                  {typeof window !== 'undefined' && 'speechSynthesis' in window ? 'Supported' : 'Unavailable'}
+                </span>
+              </div>
+
+              {/* Voice Selection */}
+              <div>
+                <label className="text-sm text-white font-medium mb-1.5 block">Synthesis Voice</label>
+                <select
+                  value={settings.ttsVoice || ''}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, ttsVoice: e.target.value }))}
+                  className="w-full px-3.5 py-2.5 bg-dark-900 border border-dark-700/80 rounded-xl text-xs text-white focus:outline-none focus:border-amber-500/50 cursor-pointer font-sans"
+                >
+                  <option value="">Default System Voice (Auto-detect)</option>
+                  {voices.map((v) => (
+                    <option key={`${v.name}-${v.lang}`} value={v.name}>
+                      {v.name} ({v.lang}) {v.default ? '★ Default' : ''}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-dark-500 mt-1">
+                  Available voices provided by your browser operating system.
+                </p>
+              </div>
+
+              {/* Speech Rate Slider */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-sm text-white font-medium">Speech Rate</label>
+                  <span className="text-xs text-amber-400 font-mono bg-dark-900 border border-dark-800 px-2 py-0.5 rounded-lg">
+                    {(settings.ttsRate ?? 1.0).toFixed(1)}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="0.5"
+                  max="2.0"
+                  step="0.05"
+                  value={settings.ttsRate ?? 1.0}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      ttsRate: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="w-full h-1.5 bg-dark-800 rounded-full appearance-none cursor-pointer accent-amber-500"
+                />
+                <div className="flex justify-between text-[10px] text-dark-500 mt-1 font-mono">
+                  <span>0.5x (Slow)</span>
+                  <span>1.0x (Normal)</span>
+                  <span>2.0x (Fast)</span>
+                </div>
+              </div>
+
+              {/* Speech Pitch Slider */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-sm text-white font-medium">Speech Pitch</label>
+                  <span className="text-xs text-amber-400 font-mono bg-dark-900 border border-dark-800 px-2 py-0.5 rounded-lg">
+                    {(settings.ttsPitch ?? 1.0).toFixed(1)}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="0.5"
+                  max="1.5"
+                  step="0.05"
+                  value={settings.ttsPitch ?? 1.0}
+                  onChange={(e) =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      ttsPitch: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="w-full h-1.5 bg-dark-800 rounded-full appearance-none cursor-pointer accent-amber-500"
+                />
+                <div className="flex justify-between text-[10px] text-dark-500 mt-1 font-mono">
+                  <span>0.5x (Deep)</span>
+                  <span>1.0x (Default)</span>
+                  <span>1.5x (High)</span>
+                </div>
+              </div>
+
+              {/* Auto-readback toggle */}
+              <div className="flex items-center justify-between pt-3 border-t border-dark-800">
+                <div>
+                  <div className="text-xs text-white font-medium">Auto-readback Assistant Responses</div>
+                  <div className="text-[11px] text-dark-500 mt-0.5">
+                    Automatically speak completed assistant answers using selected voice
+                  </div>
+                </div>
+                <button
+                  onClick={() =>
+                    setSettings((prev) => ({
+                      ...prev,
+                      ttsAutoReadback: !prev.ttsAutoReadback,
+                    }))
+                  }
+                  className={`w-10 h-5 rounded-full transition-colors cursor-pointer shrink-0 ${
+                    settings.ttsAutoReadback ? 'bg-amber-600' : 'bg-dark-800'
+                  }`}
+                >
+                  <div
+                    className={`w-4 h-4 rounded-full bg-white transition-transform ${
+                      settings.ttsAutoReadback ? 'translate-x-5' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Play Test Voice Button */}
+              <div className="pt-3 border-t border-dark-800">
+                <button
+                  onClick={handlePlaySample}
+                  className={`w-full py-2.5 px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                    isPlayingSample
+                      ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                      : 'bg-dark-800 hover:bg-dark-750 text-white border border-dark-700'
+                  }`}
+                >
+                  {isPlayingSample ? (
+                    <>
+                      <Pause size={14} className="text-amber-400" />
+                      <span>Stop Voice Sample</span>
+                    </>
+                  ) : (
+                    <>
+                      <Play size={14} className="text-amber-400" />
+                      <span>Play Test Voice Sample</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Speech-to-Text (Whisper) Card */}
+            <div className="bg-black rounded-2xl border border-dark-800 p-5 space-y-4 shadow-xl">
+              <div className="flex items-center justify-between pb-3 border-b border-dark-800">
+                <div className="flex items-center gap-2">
+                  <Mic size={16} className="text-cyan-400" />
+                  <span className="text-sm font-semibold text-white">Speech-to-Text (Whisper)</span>
+                </div>
+                <span className="text-xs text-cyan-400 font-mono">Local-first</span>
+              </div>
+
+              <div>
+                <label className="text-sm text-white font-medium mb-1.5 block">Local Whisper Endpoint</label>
+                <input
+                  type="text"
+                  value={settings.sttEndpoint ?? ''}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, sttEndpoint: e.target.value }))}
+                  placeholder="http://127.0.0.1:8080/inference"
+                  className="w-full px-3.5 py-2.5 bg-dark-900 border border-dark-700/80 rounded-xl text-xs text-white placeholder-dark-600 focus:outline-none focus:border-cyan-500/50 font-mono"
+                />
+                <p className="text-[11px] text-dark-500 mt-1">
+                  Hold the mic button in the chat to dictate. When set, audio is transcribed by
+                  your local whisper.cpp server and never leaves the machine; when empty, the
+                  browser's built-in dictation is used if available.
+                </p>
+              </div>
+            </div>
+
+            {/* Slime RPG Procedural Synthesizer Audio Card */}
+            <div className="bg-black rounded-2xl border border-slime-500/20 p-5 space-y-4 shadow-xl">
+              <div className="flex items-center justify-between pb-3 border-b border-dark-800">
+                <div className="flex items-center gap-2">
+                  <Music size={16} className="text-slime-400" />
+                  <span className="text-sm font-semibold text-white">Slime RPG Synthesizer Audio (SFX)</span>
+                </div>
+                <span className="text-xs text-slime-400 font-mono">Web Audio API</span>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-semibold text-white">Synthesizer Sound Effects</div>
+                  <div className="text-[11px] text-dark-400 mt-0.5">
+                    Tactile squish, level-up arpeggios, bubble pops, and sonar pings
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    slimeAudio.toggleMute();
+                    setSettings(prev => ({ ...prev }));
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer ${
+                    !slimeAudio.getMuted()
+                      ? 'bg-slime-500/20 text-slime-400 border border-slime-500/40'
+                      : 'bg-dark-800 text-dark-500 border border-dark-700'
+                  }`}
+                >
+                  {!slimeAudio.getMuted() ? 'ENABLED' : 'MUTED'}
+                </button>
+              </div>
+
+              {/* Sound Test Buttons */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-dark-800">
+                <button
+                  type="button"
+                  onClick={() => slimeAudio.playSquish()}
+                  className="px-2.5 py-1.5 bg-dark-900 hover:bg-dark-800 text-slime-400 border border-dark-700/80 rounded-lg text-xs font-mono transition-all btn-slime-tactile cursor-pointer"
+                >
+                  Squish SFX
+                </button>
+                <button
+                  type="button"
+                  onClick={() => slimeAudio.playPop()}
+                  className="px-2.5 py-1.5 bg-dark-900 hover:bg-dark-800 text-cyan-400 border border-dark-700/80 rounded-lg text-xs font-mono transition-all btn-slime-tactile cursor-pointer"
+                >
+                  Bubble Pop
+                </button>
+                <button
+                  type="button"
+                  onClick={() => slimeAudio.playLevelUp()}
+                  className="px-2.5 py-1.5 bg-dark-900 hover:bg-dark-800 text-amber-400 border border-dark-700/80 rounded-lg text-xs font-mono transition-all btn-slime-tactile cursor-pointer"
+                >
+                  Level Up Chime
+                </button>
+                <button
+                  type="button"
+                  onClick={() => slimeAudio.playPing()}
+                  className="px-2.5 py-1.5 bg-dark-900 hover:bg-dark-800 text-violet-400 border border-dark-700/80 rounded-lg text-xs font-mono transition-all btn-slime-tactile cursor-pointer"
+                >
+                  Sonar Ping
+                </button>
+              </div>
             </div>
           </div>
         )}

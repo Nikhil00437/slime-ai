@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { getVaultState, getVaultStorageInfo, VaultState } from '../api/vault';
-import { getBrowserInfo, BrowserType } from '../api/browserDetection';
+import { getBrowserInfo } from '../api/browserDetection';
 import { HardDrive, AlertTriangle, CheckCircle, XCircle, Info } from 'lucide-react';
+import { BrowserIcon } from './Icon';
 
 interface StorageInfo {
   used: number;
@@ -16,19 +17,6 @@ function formatBytes(bytes: number): string {
   const sizes = ['B', 'KB', 'MB', 'GB'];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
-}
-
-function getBrowserIcon(browser: BrowserType): string {
-  const icons: Record<BrowserType, string> = {
-    chrome: '🔵',
-    brave: '🦁',
-    edge: '🌐',
-    opera: '🔴',
-    firefox: '🦊',
-    safari: '🧭',
-    unknown: '❓',
-  };
-  return icons[browser];
 }
 
 export function VaultBrowserStatus() {
@@ -62,7 +50,7 @@ export function VaultBrowserStatus() {
   return (
     <div className="vault-browser-status p-4 rounded-lg bg-dark-800/50 border border-dark-700">
       <div className="flex items-center gap-3 mb-3">
-        <span className="text-2xl">{getBrowserIcon(browserInfo.browser)}</span>
+        <BrowserIcon type={browserInfo.browser} size={14} />
         <div>
           <h3 className="text-sm font-semibold text-dark-100">{browserInfo.browserName}</h3>
           <p className="text-xs text-dark-500">

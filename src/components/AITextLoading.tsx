@@ -1,13 +1,7 @@
 "use client";
 
 /**
- * @author: @kokonutui
- * @description: AI Text Loading - Context-aware loading animation with dynamic LLM state presets
- * @version: 1.1.0
- * @date: 2026-07-23
- * @license: MIT
- * @website: https://kokonutui.com
- * @github: https://github.com/kokonut-labs/kokonutui
+ * @description: AI Text Loading - Context-aware loading animation with dynamic LLM state presets and organic Slime Indicator
  */
 
 import { AnimatePresence, motion } from "motion/react";
@@ -63,10 +57,10 @@ const PRESET_TEXTS: Record<AITextLoadingMode, string[]> = {
     "Synthesizing findings...",
   ],
   generating: [
-    "Thinking...",
+    "Synthesizing slime stream...",
     "Processing...",
-    "Analyzing...",
     "Formulating response...",
+    "Crystallizing thought...",
     "Almost ready...",
   ],
 };
@@ -74,8 +68,8 @@ const PRESET_TEXTS: Record<AITextLoadingMode, string[]> = {
 const sizeClasses: Record<string, string> = {
   sm: "text-xs font-semibold",
   md: "text-base font-bold",
-  lg: "text-2xl font-bold",
-  xl: "text-3xl font-bold",
+  lg: "text-xl font-bold font-display",
+  xl: "text-2xl font-bold font-display",
 };
 
 export default function AITextLoading({
@@ -114,13 +108,47 @@ export default function AITextLoading({
   return (
     <div
       className={cn(
-        "flex items-center justify-center",
+        "flex flex-col items-center justify-center gap-3",
         compact ? "" : "p-6 md:p-8"
       )}
     >
+      {/* Mini animated squishy slime blob */}
+      <div className="relative flex items-center justify-center">
+        <svg
+          width={compact ? "24" : "38"}
+          height={compact ? "20" : "32"}
+          viewBox="0 0 100 85"
+          className="animate-bounce"
+          style={{ animationDuration: '1.2s' }}
+        >
+          <defs>
+            <linearGradient id="aiLoadingSlimeGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#4ade80" />
+              <stop offset="60%" stopColor="#22c55e" />
+              <stop offset="100%" stopColor="#15803d" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M 15,72 C 8,50 18,12 50,12 C 82,12 92,50 85,72 C 80,82 20,82 15,72 Z"
+            fill="url(#aiLoadingSlimeGrad)"
+            stroke="#16a34a"
+            strokeWidth="3"
+          />
+          <ellipse cx="36" cy="28" rx="12" ry="6" fill="#ffffff" opacity="0.6" transform="rotate(-18 36 28)" />
+          {/* Eyes */}
+          <circle cx="38" cy="46" r="5" fill="#020617" />
+          <circle cx="36.5" cy="44" r="2" fill="#ffffff" />
+          <circle cx="62" cy="46" r="5" fill="#020617" />
+          <circle cx="60.5" cy="44" r="2" fill="#ffffff" />
+          {/* Thinking mouth */}
+          <ellipse cx="50" cy="56" rx="3.5" ry="4" fill="#020617" />
+        </svg>
+        <div className="absolute -inset-2 bg-slime-500/20 rounded-full blur-md pointer-events-none" />
+      </div>
+
       <motion.div
         animate={{ opacity: 1 }}
-        className={cn("relative", compact ? "" : "w-full px-4 py-2 flex justify-center")}
+        className={cn("relative", compact ? "" : "w-full px-4 flex justify-center")}
         initial={{ opacity: 0 }}
         transition={{ duration: 0.5 }}
       >
@@ -132,18 +160,18 @@ export default function AITextLoading({
               backgroundPosition: ["200% center", "-200% center"],
             }}
             className={cn(
-              "flex min-w-max justify-center whitespace-nowrap bg-[length:200%_100%] bg-gradient-to-r from-neutral-950 via-neutral-400 to-neutral-950 bg-clip-text text-transparent dark:from-white dark:via-neutral-600 dark:to-white",
+              "flex min-w-max justify-center whitespace-nowrap bg-[length:200%_100%] bg-gradient-to-r from-dark-100 via-slime-400 to-dark-100 bg-clip-text text-transparent",
               sizeClasses[effectiveSize],
               className
             )}
-            exit={{ opacity: 0, y: -16 }}
-            initial={{ opacity: 0, y: 16 }}
+            exit={{ opacity: 0, y: -12 }}
+            initial={{ opacity: 0, y: 12 }}
             key={`${effectiveTexts.join('-')}-${currentTextIndex}`}
             transition={{
-              opacity: { duration: 0.5, ease: "easeInOut" },
-              y: { duration: 0.5, ease: "easeOut" },
+              opacity: { duration: 0.4, ease: "easeInOut" },
+              y: { duration: 0.4, ease: "easeOut" },
               backgroundPosition: {
-                duration: 4.5,
+                duration: 4,
                 ease: "linear",
                 repeat: Number.POSITIVE_INFINITY,
               },

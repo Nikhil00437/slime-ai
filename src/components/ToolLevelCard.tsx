@@ -1,11 +1,13 @@
 /**
- * ToolLevelCard - Displays tool level progression
+ * ToolLevelCard - Displays tool level progression with Cyber-Bio Game Telemetry
  * Phase 4: Tool Leveling UI
  */
 
-import React from 'react';
-import { ToolLevel, getToolNextLevelThreshold, TOOL_RANK_META, ToolRank } from '../types';
-import { ThumbsUp, ThumbsDown, TrendingUp, Clock } from 'lucide-react';
+import React, { useState } from 'react';
+import { ToolLevel, getToolNextLevelThreshold, TOOL_RANK_META } from '../types';
+import { ThumbsUp, ThumbsDown, TrendingUp, Clock, Sparkles } from 'lucide-react';
+import { RankIcon } from './Icon';
+import { slimeAudio } from '../utils/slimeAudio';
 
 interface ToolLevelCardProps {
   toolId: string;
@@ -16,15 +18,6 @@ interface ToolLevelCardProps {
   compact?: boolean;
 }
 
-const RankIcon: React.FC<{ rank: ToolRank; size?: number }> = ({ rank, size = 14 }) => {
-  const meta = TOOL_RANK_META[rank];
-  return (
-    <span style={{ fontSize: size }} role="img" aria-label={meta.label}>
-      {meta.icon}
-    </span>
-  );
-};
-
 export const ToolLevelCard: React.FC<ToolLevelCardProps> = ({
   toolId,
   toolName,
@@ -33,6 +26,7 @@ export const ToolLevelCard: React.FC<ToolLevelCardProps> = ({
   onThumbsDown,
   compact = false,
 }) => {
+  const [xpFloater, setXpFloater] = useState<string | null>(null);
   const meta = TOOL_RANK_META[level.rank];
   const nextThreshold = getToolNextLevelThreshold(level.level);
   const progress = level.totalCalls > 0 
@@ -43,26 +37,31 @@ export const ToolLevelCard: React.FC<ToolLevelCardProps> = ({
     ? Math.round((level.successfulCalls / level.totalCalls) * 100)
     : 0;
 
+  const handleThumbsUpClick = () => {
+    slimeAudio.playSuccess();
+    setXpFloater('+10 Mastery XP');
+    setTimeout(() => setXpFloater(null), 1500);
+    onThumbsUp?.();
+  };
+
+  const handleThumbsDownClick = () => {
+    slimeAudio.playPop();
+    onThumbsDown?.();
+  };
+
   if (compact) {
     return (
       <div
+        className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-dark-800/80 bg-dark-900/60 backdrop-blur-sm h-fit self-start transition-all hover:border-dark-700 shadow-sm"
         style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 8,
-          padding: '8px 12px',
-          background: meta.badge,
-          borderRadius: 8,
-          border: `1px solid ${meta.border}`,
-          height: 'fit-content',
-          alignSelf: 'start',
+          boxShadow: '0 0 8px 0 rgba(34, 197, 94, 0.10)',
         }}
       >
-        <RankIcon rank={level.rank} size={16} />
-        <span style={{ color: meta.color, fontWeight: 600, fontSize: 13 }}>
+        <RankIcon rank={level.rank} size={16} label={meta.label} />
+        <span className="font-semibold text-xs text-dark-100" style={{ color: meta.color }}>
           {toolName}
         </span>
-        <span style={{ color: meta.badgeText, fontSize: 11 }}>
+        <span className="text-[11px] font-mono text-dark-400">
           Lv.{level.level}
         </span>
       </div>
@@ -71,38 +70,40 @@ export const ToolLevelCard: React.FC<ToolLevelCardProps> = ({
 
   return (
     <div
+      className="relative p-4 rounded-xl border border-dark-800/80 bg-dark-900/70 backdrop-blur-sm transition-all duration-200 hover:border-dark-700 shadow-sm font-sans"
       style={{
-        background: `linear-gradient(135deg, ${meta.badge} 0%, rgba(30,30,40,1) 100%)`,
-        border: `1px solid ${meta.color}44`,
-        borderRadius: 12,
-        padding: 16,
-        boxShadow: `0 0 20px ${meta.glow}`,
+        boxShadow: '0 0 8px 0 rgba(34, 197, 94, 0.10)',
       }}
     >
+      {/* Floating XP Gain Badge on feedback */}
+      {xpFloater && (
+        <div className="absolute -top-3 right-4 z-20 px-2 py-0.5 rounded-full bg-slime-500 text-dark-950 text-[10px] font-mono font-bold shadow-md animate-bounce">
+          {xpFloater}
+        </div>
+      )}
+
       {/* Header */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <RankIcon rank={level.rank} size={24} />
-          <div>
-            <span style={{ fontWeight: 600, fontSize: 14, color: meta.color }}>
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 rounded-lg bg-dark-800/80 border border-dark-700/60 shrink-0">
+            <RankIcon rank={level.rank} size={16} label={meta.label} />
+          </div>
+          <div className="min-w-0">
+            <span className="font-semibold text-sm text-dark-100 truncate block" style={{ color: meta.color }}>
               {toolName}
             </span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+            <div className="flex items-center gap-2 mt-0.5">
               <span
+                className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider font-mono"
                 style={{
-                  background: meta.color,
-                  color: meta.badge,
-                  fontSize: 10,
-                  fontWeight: 700,
-                  padding: '2px 8px',
-                  borderRadius: 20,
-                  textTransform: 'uppercase',
-                  letterSpacing: '0.08em',
+                  backgroundColor: `${meta.color}20`,
+                  color: meta.color,
+                  border: `1px solid ${meta.color}40`,
                 }}
               >
                 {meta.label}
               </span>
-              <span style={{ color: meta.badgeText, fontSize: 12 }}>
+              <span className="text-xs text-dark-400 font-mono">
                 Level {level.level}
               </span>
             </div>
@@ -110,114 +111,79 @@ export const ToolLevelCard: React.FC<ToolLevelCardProps> = ({
         </div>
 
         {/* Stats */}
-        <div style={{ display: 'flex', gap: 12, fontSize: 11, color: meta.badgeText }}>
-          <div style={{ textAlign: 'center' }}>
-            <div style={{ fontWeight: 700, fontSize: 14 }}>{level.totalCalls}</div>
-            <div style={{ opacity: 0.7 }}>calls</div>
+        <div className="flex gap-2 text-xs text-dark-400 shrink-0 font-mono">
+          <div className="text-center px-2 py-1 bg-dark-950/60 rounded-lg border border-dark-800/60">
+            <div className="font-bold text-sm text-dark-100">{level.totalCalls}</div>
+            <div className="text-[10px] text-dark-500 uppercase">calls</div>
           </div>
-          <div style={{ textAlign: 'center' }}>
-            <div style={{ fontWeight: 700, fontSize: 14, color: '#68D391' }}>{successRate}%</div>
-            <div style={{ opacity: 0.7 }}>success</div>
+          <div className="text-center px-2 py-1 bg-dark-950/60 rounded-lg border border-dark-800/60">
+            <div className="font-bold text-sm text-slime-400">{successRate}%</div>
+            <div className="text-[10px] text-dark-500 uppercase">success</div>
           </div>
         </div>
       </div>
 
       {/* Progress bar */}
-      <div style={{ marginBottom: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 11 }}>
-          <span style={{ display: 'flex', alignItems: 'center', gap: 4, color: meta.badgeText }}>
-            <TrendingUp size={12} />
+      <div className="mb-3">
+        <div className="flex justify-between items-center mb-1.5 text-xs">
+          <span className="flex items-center gap-1.5 text-dark-400 font-medium text-[11px]">
+            <TrendingUp size={12} className="text-slime-400" />
             Progress to Lv.{level.level + 1}
           </span>
-          <span style={{ color: 'rgba(200,200,220,0.5)' }}>
+          <span className="text-dark-500 font-mono text-[11px]">
             {level.totalCalls} / {nextThreshold} calls
           </span>
         </div>
-        <div
-          style={{
-            width: '100%',
-            height: 6,
-            background: meta.border,
-            borderRadius: 3,
-            overflow: 'hidden',
-          }}
-        >
+        <div className="relative w-full h-1.5 bg-dark-800 rounded-full overflow-hidden">
           <div
+            className="h-full rounded-full transition-all duration-500 bg-gradient-to-r from-slime-600 via-slime-400 to-cyan-400"
             style={{
               width: `${progress}%`,
-              height: '100%',
-              background: `linear-gradient(90deg, ${meta.border}, ${meta.color})`,
-              borderRadius: 3,
-              transition: 'width 0.3s ease',
             }}
           />
         </div>
       </div>
 
-      {/* Mastery points */}
-      <div style={{ 
-        display: 'flex', 
-        alignItems: 'center', 
-        justifyContent: 'space-between',
-        paddingTop: 8,
-        borderTop: `1px solid ${meta.border}44`,
-      }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: meta.badgeText }}>
-          <span style={{ color: meta.color, fontWeight: 600 }}>{level.masteryPoints}</span>
-          mastery points
+      {/* Mastery points & Actions */}
+      <div className="flex items-center justify-between pt-2.5 border-t border-dark-800/80 text-xs">
+        <div className="flex items-center gap-1.5 text-[11px] text-dark-400 font-mono">
+          <span className="font-semibold text-slime-400" style={{ color: meta.color }}>
+            {level.masteryPoints}
+          </span>
+          <span>mastery points</span>
         </div>
 
         {/* Last used */}
         {level.lastUsed && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'rgba(200,200,220,0.5)' }}>
-            <Clock size={10} />
-            {new Date(level.lastUsed).toLocaleDateString()}
+          <div className="flex items-center gap-1 text-[11px] text-dark-500 font-mono">
+            <Clock size={11} />
+            <span>{new Date(level.lastUsed).toLocaleDateString()}</span>
           </div>
         )}
 
         {/* Thumbs buttons */}
         {(onThumbsUp || onThumbsDown) && (
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="flex items-center gap-1.5">
             {onThumbsUp && (
               <button
-                onClick={onThumbsUp}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: '4px 10px',
-                  borderRadius: 20,
-                  background: 'rgba(72,187,120,0.15)',
-                  border: '1px solid rgba(72,187,120,0.3)',
-                  color: '#68D391',
-                  cursor: 'pointer',
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
+                type="button"
+                onClick={handleThumbsUpClick}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-slime-500/10 hover:bg-slime-500/20 text-slime-400 border border-slime-500/30 transition-all btn-press cursor-pointer"
+                title="Thumbs up tool"
               >
-                <ThumbsUp size={12} />
-                {level.thumbsUp}
+                <ThumbsUp size={11} />
+                <span>{level.thumbsUp}</span>
               </button>
             )}
             {onThumbsDown && (
               <button
-                onClick={onThumbsDown}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: '4px 10px',
-                  borderRadius: 20,
-                  background: 'rgba(245,101,101,0.15)',
-                  border: '1px solid rgba(245,101,101,0.3)',
-                  color: '#FC8181',
-                  cursor: 'pointer',
-                  fontSize: 12,
-                  fontWeight: 600,
-                }}
+                type="button"
+                onClick={handleThumbsDownClick}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 transition-all btn-press cursor-pointer"
+                title="Thumbs down tool"
               >
-                <ThumbsDown size={12} />
-                {level.thumbsDown}
+                <ThumbsDown size={11} />
+                <span>{level.thumbsDown}</span>
               </button>
             )}
           </div>

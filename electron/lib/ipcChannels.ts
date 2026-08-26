@@ -27,6 +27,13 @@ export const IPC = {
   // Scraper Sidecar
   SCRAPER_STATUS: 'scraper:status',
   SCRAPER_RESTART: 'scraper:restart',
+
+  // Window controls (custom title bar)
+  WINDOW_MINIMIZE: 'window:minimize',
+  WINDOW_MAXIMIZE_TOGGLE: 'window:maximize-toggle',
+  WINDOW_CLOSE: 'window:close',
+  WINDOW_IS_MAXIMIZED: 'window:is-maximized',
+  WINDOW_MAXIMIZED_CHANGED: 'window:maximized-changed',
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];

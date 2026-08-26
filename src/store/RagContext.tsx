@@ -14,7 +14,7 @@ import { buildRagContext } from '../api/rag/retrieve';
 
 // ─── Context Type ─────────────────────────────────────────────────────────
 
-interface RagContextType {
+export interface RagContextType {
   documents: RagDocument[];
   knowledgeBases: KnowledgeBase[];
   isProcessing: boolean;

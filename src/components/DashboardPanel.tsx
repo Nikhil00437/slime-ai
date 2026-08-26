@@ -26,6 +26,7 @@ import {
 import { ModelUsageCard } from './dashboard/ModelUsageCard';
 import { ToolAnalyticsTable } from './dashboard/ToolAnalyticsTable';
 import { formatCost, formatTokenCount } from '../api/pricing';
+import { SlimeQuestCard } from './SlimeQuestCard';
 
 export const DashboardPanel: React.FC = () => {
   const {
@@ -220,7 +221,7 @@ export const DashboardPanel: React.FC = () => {
             {analytics.avgResponseTimeMs} <span className="text-xs font-normal text-dark-400">ms</span>
           </div>
           <div className="mt-2 text-[11px] text-emerald-400 font-semibold">
-            ⚡ {analytics.avgTokensPerSec} tok/sec throughput
+            <span className="flex items-center gap-1"><Zap size={12} aria-hidden="true" /> {analytics.avgTokensPerSec} tok/sec throughput</span>
           </div>
         </div>
       </div>
@@ -254,6 +255,9 @@ export const DashboardPanel: React.FC = () => {
       {/* Tab 1: Overview & Velocity */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {/* Slime RPG Progression Hub */}
+          <SlimeQuestCard />
+
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Time Series Token Line Chart */}
             <div className="lg:col-span-2 bg-dark-800/60 backdrop-blur-md border border-dark-700/60 rounded-2xl p-6 shadow-xl">
