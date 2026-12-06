@@ -9,17 +9,32 @@ import {
   withRetry 
 } from './retry';
 
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
 function normalizeBaseUrl(url: string): string {
   return url.replace(/\/+$/, '');
+}
+
+function isAbortError(error: unknown): boolean {
+  if (error instanceof Error) return error.name === 'AbortError';
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { name?: unknown }).name === 'AbortError'
+  );
 }
 
 export async function localFetch(url: string, options?: RequestInit): Promise<Response> {
   try {
     return await fetch(url, options);
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw err;
-    }
+    // An aborted request must never be retried against the localhost fallback;
+    // DOMException is not always `instanceof Error`, so check the name too.
+    if (isAbortError(err)) throw err;
     if (url.includes('localhost')) {
       const fallbackUrl = url.replace('localhost', '127.0.0.1');
       try {
@@ -30,6 +45,33 @@ export async function localFetch(url: string, options?: RequestInit): Promise<Re
     }
     throw err;
   }
+}
+
+/**
+ * Combine several signals, aborting the result when any source aborts.
+ * Used so a caller's cancel signal and an internal timeout both stop the request.
+ */
+function mergeSignals(...signals: Array<AbortSignal | undefined>): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const cleanups: Array<() => void> = [];
+
+  for (const signal of signals) {
+    if (!signal) continue;
+    if (signal.aborted) {
+      controller.abort(signal.reason);
+      break;
+    }
+    const onAbort = () => controller.abort(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    cleanups.push(() => signal.removeEventListener('abort', onAbort));
+  }
+
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const cleanup of cleanups) cleanup();
+    },
+  };
 }
 
 export async function detectOllamaModels(baseUrl: string): Promise<ModelInfo[]> {
@@ -593,7 +635,9 @@ export async function streamChatCompletion(
   apiKey?: string,
   callbacks?: StreamCallbacks,
   images?: ImageAttachment[],
-  tools?: ToolDefinition[]
+  tools?: ToolDefinition[],
+  signal?: AbortSignal,
+  abortController?: AbortController
 ): Promise<void> {
   const STREAM_INACTIVITY_TIMEOUT_MS = 10000; // 10 seconds
   let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -601,7 +645,12 @@ export async function streamChatCompletion(
   const resetInactivityTimer = () => {
     if (inactivityTimer) clearTimeout(inactivityTimer);
     inactivityTimer = setTimeout(() => {
-      safeCallbacks.onError('Stream inactivity timeout: No data received within 10s');
+      if (signal?.aborted) return;
+      // Abort the underlying request so the HTTP/provider layer actually
+      // stops, not just the callback stream. The runTurn signal is the
+      // controller's signal, so this also ends the turn without a retry.
+      abortController?.abort();
+      callbacks?.onError('Stream inactivity timeout: No data received within 10s');
     }, STREAM_INACTIVITY_TIMEOUT_MS);
   };
 
@@ -612,28 +661,31 @@ export async function streamChatCompletion(
     }
   };
 
-  // Start 10-second inactivity watchdog
-  resetInactivityTimer();
-
-  const safeCallbacks: StreamCallbacks = {
+  // Every provider call site uses `callbacks` directly. Rebind the parameter
+  // to the wrapper so chunk/tool activity re-arms the watchdog and terminal
+  // callbacks clear it — otherwise the timer fires once at 10s unconditionally.
+  const originalCallbacks = callbacks;
+  callbacks = {
     onChunk: (text) => {
       resetInactivityTimer();
-      callbacks?.onChunk(text);
+      originalCallbacks?.onChunk(text);
     },
     onToolCalls: (deltas) => {
       resetInactivityTimer();
-      callbacks?.onToolCalls?.(deltas);
+      originalCallbacks?.onToolCalls?.(deltas);
     },
     onComplete: (usage) => {
       clearInactivityTimer();
-      callbacks?.onComplete(usage);
+      originalCallbacks?.onComplete(usage);
     },
     onError: (err) => {
       clearInactivityTimer();
-      callbacks?.onError(err);
+      originalCallbacks?.onError(err);
     },
   };
-  const wrappedCallbacks = safeCallbacks;
+
+  // Start 10-second inactivity watchdog
+  resetInactivityTimer();
 
   if (provider === 'ollama') {
     const endpoint = `${baseUrl}/api/chat`;
@@ -672,6 +724,7 @@ export async function streamChatCompletion(
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ollamaBody),
+        signal,
       });
 
       if (!res.ok) {
@@ -807,6 +860,7 @@ export async function streamChatCompletion(
         method: 'POST',
         headers: anthropicHeaders,
         body: JSON.stringify(anthropicBody),
+        signal,
       });
 
       if (!res.ok) {
@@ -822,38 +876,33 @@ export async function streamChatCompletion(
       }
 
       const decoder = new TextDecoder();
+      let buffer = '';
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
 
-        const chunk = decoder.decode(value);
-        const lines = chunk.split('\n');
+        // SSE lines can be split across reads; keep the trailing fragment.
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
         for (const line of lines) {
           const trimmed = line.trim();
-          // Skip empty lines - don't trigger onComplete
-          if (!trimmed) continue;
-
-          // Handle message_stop event for completion
-          if (trimmed.includes('message_stop')) {
-              // Try to extract usage from message_stop event
-              try {
-                const parsed = JSON.parse(trimmed.slice(6));
-                if (parsed.usage) {
-                  callbacks?.onComplete({
-                    inputTokens: parsed.usage.input_tokens || 0,
-                    outputTokens: parsed.usage.output_tokens || 0,
-                    totalTokens: (parsed.usage.input_tokens || 0) + (parsed.usage.output_tokens || 0),
-                  });
-                  return;
-                }
-              } catch {}
-              callbacks?.onComplete();
-              return;
-            }
-            if (!trimmed.startsWith('data: ')) continue;
+          if (!trimmed || !trimmed.startsWith('data: ')) continue;
 
           try {
             const parsed = JSON.parse(trimmed.slice(6));
+            if (parsed.type === 'message_stop') {
+              if (parsed.usage) {
+                callbacks?.onComplete({
+                  inputTokens: parsed.usage.input_tokens || 0,
+                  outputTokens: parsed.usage.output_tokens || 0,
+                  totalTokens: (parsed.usage.input_tokens || 0) + (parsed.usage.output_tokens || 0),
+                });
+              } else {
+                callbacks?.onComplete();
+              }
+              return;
+            }
             if (parsed.type === 'content_block_delta' && parsed.delta?.text) {
               callbacks?.onChunk(parsed.delta.text);
             }
@@ -883,8 +932,9 @@ export async function streamChatCompletion(
       callbacks?.onComplete();
       return;
     } catch (err: any) {
+      // Never complete after an error: runTurn clears the failure state on
+      // completion, which would persist a partial answer as a success.
       callbacks?.onError(err.message || 'Stream error');
-      callbacks?.onComplete();
       return;
     }
   }
@@ -954,6 +1004,7 @@ export async function streamChatCompletion(
           'x-goog-api-key': apiKey || '',
         },
         body: JSON.stringify(geminiBody),
+        signal,
       });
 
       if (!res.ok) {
@@ -969,12 +1020,14 @@ export async function streamChatCompletion(
       }
 
       const decoder = new TextDecoder();
+      let buffer = '';
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
 
-        const chunk = decoder.decode(value);
-        const lines = chunk.split('\n');
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
         for (const line of lines) {
           const trimmed = line.trim();
           if (!trimmed || !trimmed.startsWith('data: ')) continue;
@@ -1108,6 +1161,7 @@ try {
     method: 'POST',
     headers: requestHeaders,
     body: JSON.stringify(body),
+    signal,
   });
 
   if (!res.ok) {
@@ -1227,7 +1281,7 @@ try {
   callbacks?.onComplete(finalUsage ? {
     inputTokens: finalUsage.prompt_tokens || 0,
     outputTokens: finalUsage.completion_tokens || 0,
-    totalTokens: finalUsage.total_tokens || 0,
+    totalTokens: finalUsage.total_tokens || (finalUsage.prompt_tokens || 0) + (finalUsage.completion_tokens || 0),
   } : undefined);
     } catch (err) {
     callbacks?.onError(err instanceof Error ? err.message : 'Stream error');
@@ -1243,8 +1297,45 @@ export async function nonStreamChatCompletion(
   temperature: number,
   maxTokens: number,
   apiKey?: string,
-  images?: ImageAttachment[]
-): Promise<string> {
+  images?: ImageAttachment[],
+  options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<{ content: string; usage: TokenUsage }> {
+  const timeoutMs = options?.timeoutMs ?? getRequestTimeout(provider);
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(() => timeoutController.abort(), timeoutMs);
+  const merged = mergeSignals(options?.signal, timeoutController.signal);
+
+  try {
+    return await runNonStreamRequest(
+      provider,
+      baseUrl,
+      modelId,
+      messages,
+      systemPrompt,
+      temperature,
+      maxTokens,
+      merged.signal,
+      apiKey,
+      images,
+    );
+  } finally {
+    clearTimeout(timeoutId);
+    merged.dispose();
+  }
+}
+
+async function runNonStreamRequest(
+  provider: ProviderType,
+  baseUrl: string,
+  modelId: string,
+  messages: ChatMessage[],
+  systemPrompt: string,
+  temperature: number,
+  maxTokens: number,
+  signal: AbortSignal,
+  apiKey?: string,
+  images?: ImageAttachment[],
+): Promise<{ content: string; usage: TokenUsage }> {
   
   if (provider === 'ollama') {
     const formattedMessages = [
@@ -1261,10 +1352,14 @@ export async function nonStreamChatCompletion(
         stream: false,
         options: { temperature, num_predict: maxTokens },
       }),
+      signal,
     });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    return data.message?.content || '';
+    const content = data.message?.content || '';
+    const inputTokens = data.prompt_eval_count || 0;
+    const outputTokens = data.eval_count || 0;
+    return { content, usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } };
   }
 
   if (provider === 'anthropic') {
@@ -1284,10 +1379,14 @@ export async function nonStreamChatCompletion(
         messages: messages.map((m) => ({ role: m.role, content: m.content })),
         system: systemPrompt,
       }),
+      signal,
     });
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    return data.content?.[0]?.text || '';
+    const content = data.content?.[0]?.text || '';
+    const inputTokens = data.usage?.input_tokens || 0;
+    const outputTokens = data.usage?.output_tokens || 0;
+    return { content, usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } };
   }
 
   if (provider === 'gemini') {
@@ -1335,11 +1434,15 @@ export async function nonStreamChatCompletion(
           contents: geminiMessages,
           generationConfig: { temperature, maxOutputTokens: maxTokens },
         }),
+        signal,
       }
     );
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
-    return data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const content = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const inputTokens = data.usageMetadata?.promptTokenCount || 0;
+    const outputTokens = data.usageMetadata?.candidatesTokenCount || 0;
+    return { content, usage: { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens } };
   }
 
   const normalized = normalizeBaseUrl(baseUrl);
@@ -1368,8 +1471,19 @@ export async function nonStreamChatCompletion(
       temperature,
       max_tokens: maxTokens,
     }),
+    signal,
   });
   if (!res.ok) throw new Error(await res.text());
   const data = await res.json();
-  return data.choices?.[0]?.message?.content || '';
+  const content = data.choices?.[0]?.message?.content || '';
+  const inputTokens = data.usage?.prompt_tokens || 0;
+  const outputTokens = data.usage?.completion_tokens || 0;
+  return {
+    content,
+    usage: {
+      inputTokens,
+      outputTokens,
+      totalTokens: data.usage?.total_tokens || inputTokens + outputTokens,
+    },
+  };
 }

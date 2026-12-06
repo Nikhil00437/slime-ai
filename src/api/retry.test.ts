@@ -77,6 +77,17 @@ describe('retry', () => {
       expect(isRetryableError(503, cfg)).toBe(true);
     });
 
+    it('retries HTTP codes embedded in provider error strings', () => {
+      expect(isRetryableError('API error (429): rate limit exceeded', cfg)).toBe(true);
+      expect(isRetryableError('HTTP 503 Service Unavailable', cfg)).toBe(true);
+      expect(isRetryableError('API error (500): upstream failure', cfg)).toBe(true);
+    });
+
+    it('does not retry non-retryable HTTP codes embedded in messages', () => {
+      expect(isRetryableError('API error (400): bad request', cfg)).toBe(false);
+      expect(isRetryableError('API error (401): invalid api key', cfg)).toBe(false);
+    });
+
     it('returns false for non-retryable HTTP codes', () => {
       expect(isRetryableError(400, cfg)).toBe(false);
       expect(isRetryableError(401, cfg)).toBe(false);

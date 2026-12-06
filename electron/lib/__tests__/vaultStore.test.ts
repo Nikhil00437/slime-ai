@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -81,6 +81,14 @@ describe('VaultStore (Node fs)', () => {
     expect(await store.loadConversation('c1')).not.toBeNull();
     await store.deleteConversation('c1');
     expect(await store.loadConversation('c1')).toBeNull();
+  });
+
+  it('refuses to save a conversation whose id could escape the chats directory', async () => {
+    await store.init();
+    for (const id of ['../../escape', '..\\..\\escape', '..', '.']) {
+      expect(await store.saveConversation(makeConversation(id, 'Evil'))).toBe(false);
+    }
+    expect(existsSync(join(dir, 'escape.md'))).toBe(false);
   });
 
   it('sorts conversations by updatedAt descending', async () => {

@@ -73,6 +73,7 @@ vi.mock('../api/providers', async (importOriginal) => {
         callbacks,
         imageAttachments: args[9],
         nativeTools: args[10],
+        signal: args[11],
       });
     }),
     nonStreamChatCompletion: vi.fn(async () => 'mock response'),
@@ -186,7 +187,7 @@ function TestChatComponent({ autoSelectFirstConv = true }: { autoSelectFirstConv
       >
         Flush Queue
       </button>
-      <button onClick={() => chat.handleToolApprove(['bash'])}>Approve Tool</button>
+      <button onClick={() => chat.handleToolApprove(['tc-1'])}>Approve Tool</button>
       <button onClick={() => chat.handleToolDeny()}>Deny Tool</button>
       <button onClick={() => conv.createConversation('llama3:8b', 'ollama')}>Create Conv</button>
     </div>
@@ -286,12 +287,14 @@ describe('ChatContext', () => {
 
   it('handles streaming cancellation via stopStreaming and resets isStreaming flag', async () => {
     let cancelPromiseResolve: () => void;
+    let streamSignal: AbortSignal | undefined;
     const hangPromise = new Promise<void>((resolve) => {
       cancelPromiseResolve = resolve;
       pendingHangResolvers.push(resolve);
     });
 
     mockStreamChatBehavior = async (args) => {
+      streamSignal = args.signal;
       args.callbacks?.onChunk?.('Partial streaming start...');
       // Hang until stopStreaming or timeout
       await hangPromise;
@@ -324,6 +327,7 @@ describe('ChatContext', () => {
 
     // Cancel streaming
     await user.click(screen.getByText('Stop Streaming'));
+    expect(streamSignal?.aborted).toBe(true);
     cancelPromiseResolve!();
 
     await waitFor(() => {
@@ -660,7 +664,9 @@ describe('ChatContext', () => {
     await waitFor(() => {
       const messages = screen.getByTestId('messages');
       expect(messages.textContent).toContain('It is 4.');
+      expect(messages.textContent).not.toContain('It is 5');
     });
+    expect(screen.getByTestId('messageCount').textContent).toBe('2');
   });
 
   it('edits last message and resends via editLastMessage', async () => {
@@ -686,7 +692,9 @@ describe('ChatContext', () => {
       expect(screen.getByTestId('messageCount').textContent).toBe('2');
     });
 
+    let streamedMessages: Array<{ role: string; content: string }> = [];
     mockStreamChatBehavior = async (args) => {
+      streamedMessages = args.messages;
       args.callbacks?.onChunk?.('Response to edited');
       await args.callbacks?.onComplete?.();
     };
@@ -699,6 +707,13 @@ describe('ChatContext', () => {
       const messages = screen.getByTestId('messages');
       expect(messages.textContent).toContain('Response to edited');
     });
+
+    // The model must see only the edited history, and the turn must not
+    // duplicate the user message or keep the old assistant answer.
+    expect(streamedMessages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'Edited message content'],
+    ]);
+    expect(screen.getByTestId('messageCount').textContent).toBe('2');
   });
 
   it('retries failed message turn via retryLastMessage', async () => {

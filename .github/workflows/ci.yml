@@ -55,6 +55,13 @@ jobs:
       - name: Install Playwright Browsers
         run: playwright install chromium --with-deps
 
+      - name: Run Scraper Tests and Real-Crawl Smoke
+        run: |
+          python3 scraper/test_startup_guard.py
+          python3 scraper/test_token_auth.py
+          python3 scraper/test_ssrf_guard.py
+          pytest -q scraper/test_real_crawl.py
+
   docker-build:
     name: Docker Image Build Validation
     runs-on: ubuntu-latest
@@ -82,3 +89,19 @@ jobs:
           file: ./scraper/Dockerfile
           push: false
           tags: slime-ai-scraper:latest
+
+      - name: Run Scraper Image Real-Crawl Smoke
+        run: |
+          docker run -d --name slime-scraper-smoke             -e SCRAPER_API_TOKEN=smoke-token             -e SCRAPER_REQUIRE_AUTH=1             -p 11235:11235             slime-ai-scraper:latest
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:11235/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          response=$(curl -fsS -X POST http://localhost:11235/scrape \
+            -H 'Content-Type: application/json' \
+            -H "X-API-Token: smoke-token" \
+            -H 'Origin: http://localhost:5173' \
+            -d '{"urls":["https://example.com"]}')
+          echo "$response"
+          echo "$response" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["success"] is True, d; assert d["results"][0]["success"] is True, d; assert d["results"][0]["fit_markdown"], d'
+          docker rm -f slime-scraper-smoke

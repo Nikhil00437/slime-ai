@@ -173,20 +173,25 @@ class TimeoutError extends Error {
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+async function withTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  ms: number,
+  signal?: AbortSignal
+): Promise<T> {
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new TimeoutError(ms)), ms);
-  });
+  const onAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+
+  timer = setTimeout(() => controller.abort(new TimeoutError(ms)), ms);
 
   try {
-    const result = await Promise.race([promise, timeout]);
+    return await fn(controller.signal);
+  } finally {
     clearTimeout(timer);
-    return result;
-  } catch (e) {
-    clearTimeout(timer);
-    throw e;
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -218,15 +223,17 @@ function extractReadableContent(html: string): string {
   return (dom.body?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 8_000);
 }
 
-async function fetchAndCleanPage(url: string): Promise<string> {
+async function fetchAndCleanPage(url: string, signal?: AbortSignal): Promise<string> {
   try {
     const res = await withTimeout(
-      fetch(url, { headers: { 'User-Agent': 'SlimeAI/1.0' } }),
+      (fetchSignal) => fetch(url, { headers: { 'User-Agent': 'SlimeAI/1.0' }, signal: fetchSignal }),
       FETCH_TIMEOUT_MS,
+      signal,
     );
     if (!res.ok) return '';
     return extractReadableContent(await res.text());
-  } catch {
+  } catch (e) {
+    if (signal?.aborted) throw e;
     return '';
   }
 }
@@ -242,6 +249,7 @@ type ProviderAdapter = (
   key: string,
   searchUrl: string | undefined,
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<ProviderResult>;
 
 function normalizeResults(raw: unknown[]): SearchResult[] {
@@ -255,73 +263,81 @@ function normalizeResults(raw: unknown[]): SearchResult[] {
 
 const adapters: Record<SearchProvider, ProviderAdapter> = {
 
-  searxng: async (query, _key, searchUrl, ms) => {
-    if (!searchUrl) throw new Error('SEARXNG_URL_MISSING');
-    const url = `${searchUrl}?q=${encodeURIComponent(query)}&format=json&engines=duckduckgo,brave,google`;
-    const res = await withTimeout(fetch(url), ms);
+  searxng: async (query, _key, searchUrl, ms, signal) => {
+      if (!searchUrl) throw new Error('SEARXNG_URL_MISSING');
+      const url = `${searchUrl}?q=${encodeURIComponent(query)}&format=json&engines=duckduckgo,brave,google`;
+      const res = await withTimeout((s) => fetch(url, { signal: s }), ms, signal);
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const data = await res.json() as { results?: unknown[] };
     return { results: normalizeResults((data.results ?? []).slice(0, 5)) };
   },
 
-  custom: async (query, key, searchUrl, ms) => {
-    if (!searchUrl) throw new Error('SEARCH_URL_MISSING');
-    const headers: HeadersInit = key ? { 'Authorization': `Bearer ${key}` } : {};
-    const res = await withTimeout(
-      fetch(`${searchUrl}?q=${encodeURIComponent(query)}&format=json`, { headers }),
-      ms,
-    );
+  custom: async (query, key, searchUrl, ms, signal) => {
+      if (!searchUrl) throw new Error('SEARCH_URL_MISSING');
+      const headers: HeadersInit = key ? { 'Authorization': `Bearer ${key}` } : {};
+      const res = await withTimeout(
+        (s) => fetch(`${searchUrl}?q=${encodeURIComponent(query)}&format=json`, { headers, signal: s }),
+        ms,
+        signal,
+      );
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const data = await res.json() as { results?: unknown[] };
     return { results: normalizeResults((data.results ?? []).slice(0, 5)) };
   },
 
-  tavily: async (query, key, _url, ms) => {
-    const res = await withTimeout(
-      fetch('https://api.tavily.com/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
-        body: JSON.stringify({ query, maxResults: 5, searchDepth: 'basic', includeAnswer: false }),
-      }),
-      ms,
-    );
+  tavily: async (query, key, _url, ms, signal) => {
+      const res = await withTimeout(
+        (s) => fetch('https://api.tavily.com/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}` },
+          body: JSON.stringify({ query, maxResults: 5, searchDepth: 'basic', includeAnswer: false }),
+          signal: s,
+        }),
+        ms,
+        signal,
+      );
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const data = await res.json() as { results?: unknown[] };
     return { results: normalizeResults(data.results ?? []) };
   },
 
-  brave: async (query, key, _url, ms) => {
-    const res = await withTimeout(
-      fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=5`, {
-        headers: { 'Accept': 'application/json', 'X-Subscription-Token': key },
-      }),
-      ms,
-    );
+  brave: async (query, key, _url, ms, signal) => {
+      const res = await withTimeout(
+        (s) => fetch(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=5`, {
+          headers: { 'Accept': 'application/json', 'X-Subscription-Token': key },
+          signal: s,
+        }),
+        ms,
+        signal,
+      );
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const data = await res.json() as { web?: { results?: unknown[] } };
     return { results: normalizeResults(data.web?.results ?? []) };
   },
 
-  serper: async (query, key, _url, ms) => {
-    const res = await withTimeout(
-      fetch('https://google.serper.dev/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
-        body: JSON.stringify({ q: query, num: 5 }),
-      }),
-      ms,
-    );
+  serper: async (query, key, _url, ms, signal) => {
+      const res = await withTimeout(
+        (s) => fetch('https://google.serper.dev/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
+          body: JSON.stringify({ q: query, num: 5 }),
+          signal: s,
+        }),
+        ms,
+        signal,
+      );
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const data = await res.json() as { organic?: unknown[] };
     return { results: normalizeResults(data.organic ?? []) };
   },
 
-  ddg: async (query, _key, _url, ms) => {
-    const encoded = encodeURIComponent(query);
-    const res = await withTimeout(
-      fetch(`https://api.duckduckgo.com/?q=${encoded}&format=json&no_html=1&skip_disambig=1`),
-      ms,
-    );
+  ddg: async (query, _key, _url, ms, signal) => {
+      const encoded = encodeURIComponent(query);
+      const res = await withTimeout(
+        (s) => fetch(`https://api.duckduckgo.com/?q=${encoded}&format=json&no_html=1&skip_disambig=1`, { signal: s }),
+        ms,
+        signal,
+      );
     if (!res.ok) throw new Error(`HTTP_${res.status}`);
     const data = await res.json() as {
       RelatedTopics?: Array<{ FirstURL?: string; Text?: string }>;
@@ -363,10 +379,11 @@ async function runProvider(
   key: string,
   searchUrl: string | undefined,
   timeoutMs = SEARCH_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<ProviderResult> {
   const adapter = adapters[source];
   if (!adapter) throw new Error(`UNKNOWN_PROVIDER: ${source}`);
-  return adapter(query, key, searchUrl, timeoutMs);
+  return adapter(query, key, searchUrl, timeoutMs, signal);
 }
 
 /**
@@ -380,8 +397,9 @@ async function runProvider(
  */
 export async function webSearch(
   query: string,
-  options: { fetchFullContent?: boolean; settings?: SearchProviderSettings } = {},
+  options: { fetchFullContent?: boolean; settings?: SearchProviderSettings; signal?: AbortSignal } = {},
 ): Promise<SearchOutcome> {
+  const signal = options.signal;
   const cleanQuery = sanitizeSearchQuery(query);
   if (!cleanQuery) {
     return { error: 'empty_query', errorCode: 'EMPTY', provider: 'none' };
@@ -395,29 +413,34 @@ export async function webSearch(
 
   // Attempt 1 — primary provider, full timeout
   try {
-    result = await runProvider(config.source, cleanQuery, config.key, config.searchUrl);
-  } catch (e) {
-    lastError = e instanceof Error ? e.message : String(e);
-  }
+      result = await runProvider(config.source, cleanQuery, config.key, config.searchUrl, SEARCH_TIMEOUT_MS, signal);
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      lastError = e instanceof Error ? e.message : String(e);
+    }
 
   // Attempt 2 — simplified query on same provider (only if complex query and no results)
   if (!result?.results.length && cleanQuery.split(' ').length > 4) {
     const simple = simplifyQuery(cleanQuery);
     if (simple !== cleanQuery) {
       try {
-        result = await runProvider(config.source, simple, config.key, config.searchUrl, 8_000);
-        lastError = 'no_results'; // reset — simplified worked
-      } catch (e) {
-        lastError = e instanceof Error ? e.message : String(e);
-      }
+              result = await runProvider(config.source, simple, config.key, config.searchUrl, 8_000, signal);
+              lastError = 'no_results'; // reset — simplified worked
+            } catch (e) {
+              if (signal?.aborted) throw e;
+              lastError = e instanceof Error ? e.message : String(e);
+            }
     }
   }
 
   // Attempt 3 — DDG free fallback
   if (!result?.results.length && config.source !== 'ddg') {
     try {
-      result = await runProvider('ddg', cleanQuery, '', undefined, 10_000);
-    } catch { /* keep lastError */ }
+          result = await runProvider('ddg', cleanQuery, '', undefined, 10_000, signal);
+        } catch (e) {
+          if (signal?.aborted) throw e;
+          /* keep lastError */
+        }
   }
 
   if (!result?.results.length) {
@@ -433,12 +456,13 @@ export async function webSearch(
     await Promise.allSettled(
       result.results.slice(0, 3).map(async r => {
         if (!r.content && r.url) {
-          r.content = await fetchAndCleanPage(r.url);
+          r.content = await fetchAndCleanPage(r.url, signal);
         }
       }),
     );
   }
 
+  if (signal?.aborted) throw signal.reason;
   return { results: result.results, provider: config.source, query: cleanQuery };
 }
 

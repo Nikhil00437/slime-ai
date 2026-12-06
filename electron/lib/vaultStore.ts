@@ -1,5 +1,5 @@
 import { promises as fs } from 'fs';
-import { join } from 'path';
+import { isAbsolute, join, relative, sep } from 'path';
 import type { Conversation } from '../../src/types';
 import {
   conversationToMarkdown,
@@ -49,13 +49,24 @@ export class VaultStore {
   async saveConversation(conv: Conversation): Promise<boolean> {
     if (!this.connected) return false;
     try {
-      const file = join(this.chatsDir(), conversationFileName(conv));
+      const chatsDir = this.chatsDir();
+      const file = join(chatsDir, conversationFileName(conv));
+      if (!this.isInsideDir(chatsDir, file)) {
+        console.error('[VaultStore] Refusing to write outside the chats directory:', file);
+        return false;
+      }
       await fs.writeFile(file, conversationToMarkdown(conv), 'utf-8');
       return true;
     } catch (err) {
       console.error('[VaultStore] save failed:', err);
       return false;
     }
+  }
+
+  private isInsideDir(dir: string, target: string): boolean {
+    const rel = relative(dir, target);
+    if (rel === '') return true;
+    return rel.split(sep)[0] !== '..' && !isAbsolute(rel);
   }
 
   async listConversations(): Promise<Conversation[]> {

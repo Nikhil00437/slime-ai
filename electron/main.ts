@@ -1,8 +1,10 @@
 import { app, BrowserWindow, Menu, MenuItemConstructorOptions, ipcMain, IpcMainInvokeEvent } from 'electron';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { app as appPaths } from 'electron';
 import { promises as fs } from 'fs';
 import { IPC } from './lib/ipcChannels';
+import { installNavigationGuard } from './lib/navigationGuard';
 import { VaultStore } from './lib/vaultStore';
 import { runChat, type ChatRequest } from './lib/chatService';
 import { startScraperSidecar, stopScraperSidecar, getScraperStatus } from './lib/scraperSidecar';
@@ -94,6 +96,8 @@ function createWindow(): void {
       nodeIntegration: false,
     },
   });
+
+  installNavigationGuard(win, pathToFileURL(SITE_HTML).href);
 
   win.loadFile(SITE_HTML).catch((err: unknown) => {
     console.error('[Main] Failed to load dist/index.html. Run `npm run build` first.', err);

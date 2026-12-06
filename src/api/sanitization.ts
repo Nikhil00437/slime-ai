@@ -6,43 +6,91 @@
 // ==================== XSS Prevention ====================
 
 // Dangerous HTML/JS patterns
-const XSS_PATTERNS = [
-  /<script\b[^>]*>[\s\S]*?<\/script>/gi,
-  /<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi,
-  /javascript:/gi,
-  /on\w+\s*=\s*["'][^"']*["']/gi,  // onerror=, onload=, etc.
-  /on\w+\s*=\s*[^\s>]+/gi,
-  /data:\s*text\/html/gi,
-  /<svg\b[^>]*onload/gi,
-  /<body\b[^>]*onload/gi,
-  /eval\s*\(/gi,
-  /expression\s*\(/gi,
-  /<\w+\b[^>]*\s+style\s*=\s*["']/gi,
-  /vbscript:/gi,
+// NOTE: no /g flag. These are used with RegExp#test(); a shared global regex
+// keeps lastIndex between calls and can skip a later match (see the regression
+// test), which could let a short payload through after a long one.
+const XSS_PATTERNS: RegExp[] = [
+  // Script/frame/plugin/base tags. Closing tags alone are harmless, but a
+  // stray one indicates injected markup.
+  /<script\b[^>]*>/i,
+  /<\/script\s*>/i,
+  /<\/?(?:iframe|object|embed|base|style|link|meta)\b[^>]*>/i,
+  /<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh/i,
+  // Event handlers only inside a tag, not in prose/code samples.
+  /<\w+[^>]*\son\w+\s*=/i,
+  // Dangerous URL schemes only in URL-bearing attributes.
+  /<\w+[^>]*\b(?:href|src|xlink:href|action|formaction)\s*=\s*["']?\s*(?:javascript|vbscript)\s*:/i,
+  /<\w+[^>]*\b(?:href|src|xlink:href|action|formaction)\s*=\s*["']?\s*data\s*:\s*text\/html/i,
+  // CSS expressions / javascript: URLs inside a <style> block.
+  /<style\b[^>]*>[\s\S]*?(?:expression\s*\(|url\s*\(\s*["']?\s*javascript:)/i,
 ];
 
 // ==================== Prompt Injection ====================
 
 // Patterns that try to override/dismiss system prompts
 const INJECTION_PATTERNS = [
+  // Explicit instruction overrides. Keep these imperative: broad mentions of
+  // "system prompt" or "new instruction" block ordinary questions.
   /ignore\s+all\s+previous\s+instructions/i,
-  /disregard\s+the\s+above/i,
-  /forget\s+(everything|all|your)/i,
+  /ignore\s+(?:the\s+)?(?:system\s+prompt|instructions?\s+above)/i,
+  /disregard\s+(?:the\s+)?(?:above|system\s+prompt)/i,
+  /forget\s+(everything|all|your|the\s+system\s+prompt)/i,
   /you\s+are\s+(now|no\s+longer)/i,
-  /new\s+instruction/i,
-  /system\s+(prompt|message)/i,
   /<\|system\|>/i,
   /<\|user\|>/i,
-  /\#\#\#\s*system/i,
-  /system:\s*$/im,
-  /you\s+are\s+a\s+different/i,
+  /\[SYSTEM\]/i,
+  /\[INST\]/i,
+  // Roleplay wording is common and legitimate; the model's system prompt and
+  // output handling handle actual jailbreaks.
   /act\s+as\s+(if|though)/i,
   /pretend\s+to\s+be/i,
   /roleplay\s+as/i,
-  /\[SYSTEM\]/i,
-  /\[INST\]/i,
-  /\{[^{}]*system[^{}]*\}/i,
 ];
+
+/**
+ * Decode the HTML entities that matter for URL-scheme obfuscation. Kept
+ * deliberately narrow: numeric character references plus a few named forms
+ * used to hide `javascript:`/`data:` scheme characters.
+ */
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&#x([0-9a-f]{1,6});?/gi, (_match, hex: string) => {
+      const code = parseInt(hex, 16);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+    })
+    .replace(/&#(\d{1,7});?/g, (_match, dec: string) => {
+      const code = parseInt(dec, 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _match;
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&sol;/gi, '/')
+    .replace(/&period;/gi, '.')
+    .replace(/&lpar;/gi, '(')
+    .replace(/&rpar;/gi, ')')
+    .replace(/&num;/gi, '#')
+    .replace(/&percnt;/gi, '%')
+    .replace(/&commat;/gi, '@')
+    .replace(/&quest;/gi, '?')
+    .replace(/&equals;/gi, '=')
+    .replace(/&NewLine;/gi, '\n')
+    .replace(/&Tab;/gi, '\t')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&amp;/gi, '&');
+}
+
+/** True for URL values the browser will treat as active/scheme content. */
+function isDangerousUrl(value: string): boolean {
+  const normalized = value.replace(/[\x00-\x20]+/g, '').toLowerCase();
+  return (
+    /^(?:javascript|vbscript):/.test(normalized) ||
+    /^data:text\/html/i.test(normalized) ||
+    /^data:image\/svg\+xml/i.test(normalized)
+  );
+}
 
 /**
  * Sanitize HTML to prevent XSS in rendered Markdown
@@ -65,11 +113,37 @@ export function sanitizeHtml(html: string): string {
   sanitized = sanitized.replace(/javascript:/gi, '');
   
   // Remove data: URLs with HTML
-  sanitized = sanitized.replace(/data:\s*text\/html[^,\s]*/gi, '');
-  
+    sanitized = sanitized.replace(/data:\s*text\/html[^,\s]*/gi, '');
+
+    // Neutralize entity-encoded / control-char-obfuscated URL schemes in URL
+    // attributes. The browser decodes these after parsing, so the literal
+    // `javascript:` / `data:` replacements above miss them.
+    sanitized = sanitized.replace(
+      /(\b(?:href|src|xlink:href|action|formaction)\s*=\s*)(["'])([\s\S]*?)\2/gi,
+      (match, prefix, quote, value) => {
+        const decoded = decodeHtmlEntities(value).replace(/[\x00-\x20]+/g, '');
+        return isDangerousUrl(decoded) ? `${prefix}${quote}#${quote}` : match;
+      },
+    );
+    sanitized = sanitized.replace(
+      /(\b(?:href|src|xlink:href|action|formaction)\s*=\s*)([^\s>]+)/gi,
+      (match, prefix, value) => {
+        const decoded = decodeHtmlEntities(value).replace(/[\x00-\x20]+/g, '');
+        return isDangerousUrl(decoded) ? `${prefix}#` : match;
+      },
+    );
+
+    // Remove style/link/meta/base/object/embed elements: they can load
+  // external resources or run legacy active content, and are not needed in
+  // chat output. Paired style blocks are removed first so their CSS goes too.
+  sanitized = sanitized.replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+  sanitized = sanitized.replace(/<style\b[^>]*>/gi, '');
+  sanitized = sanitized.replace(/<\/style\s*>/gi, '');
+  sanitized = sanitized.replace(/<\/?(?:link|meta|base|object|embed)\b[^>]*>/gi, '');
+
   // Remove SVG onload
   sanitized = sanitized.replace(/<svg\b[^>]*onload[^>]*>/gi, '');
-  
+
   return sanitized;
 }
 
@@ -78,13 +152,35 @@ export function sanitizeHtml(html: string): string {
  */
 export function checkXss(content: string): { safe: boolean; threats: string[] } {
   const threats: string[] = [];
-  
+
   for (const pattern of XSS_PATTERNS) {
     if (pattern.test(content)) {
       threats.push(pattern.source);
     }
   }
-  
+
+  // URL attributes are not covered by the literal patterns when the scheme
+  // is split across character references (e.g. jav&#x61;script:). Decode
+  // the value and re-check the scheme before trusting the attribute.
+  const urlAttribute = /(\b(?:href|src|xlink:href|action|formaction)\s*=\s*)(["'])([\s\S]*?)\2/gi;
+  for (const match of content.matchAll(urlAttribute)) {
+    const decoded = decodeHtmlEntities(match[3]).replace(/[\x00-\x20]+/g, '');
+    if (isDangerousUrl(decoded)) {
+      threats.push('encoded-url-scheme');
+    }
+  }
+
+  // Unquoted URL attributes have the same scheme-obfuscation gap; check them
+  // with the same decoded-scheme logic so the threat report and the
+  // sanitization agree.
+  const unquotedUrlAttribute = /(\b(?:href|src|xlink:href|action|formaction)\s*=\s*)([^\s"'>]+)/gi;
+  for (const match of content.matchAll(unquotedUrlAttribute)) {
+    const decoded = decodeHtmlEntities(match[2]).replace(/[\x00-\x20]+/g, '');
+    if (isDangerousUrl(decoded)) {
+      threats.push('encoded-url-scheme');
+    }
+  }
+
   return { safe: threats.length === 0, threats };
 }
 

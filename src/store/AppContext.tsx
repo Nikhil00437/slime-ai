@@ -30,6 +30,7 @@ import {
   executeToolsParallel,
   handleToolExecution,
 } from '../api/tools/toolDispatcher';
+import { buildPrintDocument } from '../utils/printHtml';
 
 export interface VaultState {
   vaultConnected: boolean;
@@ -137,7 +138,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       let content = `# ${conv.title}\n\n` + conv.messages.map((m) => `${m.role === 'user' ? 'You' : 'Assistant'}: ${m.content}`).join('\n\n');
       const printWindow = window.open('', '_blank');
       if (printWindow) {
-        printWindow.document.write(`<html><head><title>${conv.title}</title></head><body><pre>${content}</pre></body></html>`);
+        printWindow.document.write(buildPrintDocument(conv.title, content));
         printWindow.document.close();
         printWindow.print();
       }

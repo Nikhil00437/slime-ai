@@ -5,6 +5,11 @@
 
 const STORAGE_PREFIX = 'mm_';
 
+// localStorage has no type tag. A raw string that happens to look like JSON
+// would be re-parsed by safeGetItem, changing its type, so strings are tagged
+// when written. The marker is intentionally prefixed to avoid collisions.
+const JSON_STRING_PREFIX = '__slime_json_string_v1__:';
+
 /**
  * Safely get item from localStorage
  */
@@ -12,6 +17,9 @@ export function safeGetItem<T = string>(key: string): T | null {
   try {
     const item = localStorage.getItem(key);
     if (item === null) return null;
+    if (item.startsWith(JSON_STRING_PREFIX)) {
+      return item.slice(JSON_STRING_PREFIX.length) as unknown as T;
+    }
     // Try to parse as JSON if it looks like JSON
     if (item.startsWith('{') || item.startsWith('[')) {
       return JSON.parse(item) as T;
@@ -29,7 +37,11 @@ export function safeGetItem<T = string>(key: string): T | null {
  */
 export function safeSetItem<T>(key: string, value: T): boolean {
   try {
-    const serialized = typeof value === 'string' ? value : JSON.stringify(value);
+    const serialized = typeof value === 'string'
+      ? (value.startsWith('{') || value.startsWith('[')
+        ? `${JSON_STRING_PREFIX}${value}`
+        : value)
+      : JSON.stringify(value);
     localStorage.setItem(key, serialized);
     return true;
   } catch (e) {

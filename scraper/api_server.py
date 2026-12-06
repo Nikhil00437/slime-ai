@@ -12,15 +12,13 @@ Security features:
 """
 
 import asyncio
-import ipaddress
+import hmac
 import logging
 import os
-import socket
 import sys
 import uuid
 from datetime import datetime
 from typing import Optional
-from urllib.parse import unquote, urlparse
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -46,73 +44,21 @@ except ImportError:
     HAS_SLOWAPI = False
 
 # Crawl4AI imports
+# Fail fast when the operator opts into requiring auth but forgot the token;
+# otherwise the scraper would start open despite SCRAPER_REQUIRE_AUTH=1.
+if os.environ.get("SCRAPER_REQUIRE_AUTH") == "1" and not os.environ.get("SCRAPER_API_TOKEN"):
+    print(
+        "ERROR: SCRAPER_REQUIRE_AUTH=1 requires SCRAPER_API_TOKEN to be set; "
+        "refusing to start with an open scraper.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
 from crawl4ai.content_filter_strategy import PruningContentFilter
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
-# Private networks and cloud metadata IPs to block (SSRF protection)
-BLOCKED_NETWORKS = [
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),  # Cloud metadata IP (AWS, GCP, Azure)
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-]
-
-BLOCKED_SCHEMES = {"file", "ftp", "gopher", "data", "javascript", "blob"}
-
-
-def validate_url(url: str) -> str:
-    """
-    Validate URL to prevent SSRF and internal network scanning.
-    Raises ValueError if URL points to an internal resource or unsafe scheme.
-    """
-    if not url or not isinstance(url, str):
-        raise ValueError("URL must be a non-empty string")
-
-    url_clean = url.strip()
-
-    if len(url_clean) > 2048:
-        raise ValueError("URL exceeds maximum length of 2048 characters")
-
-    # Check for URL-encoding tricks
-    if "%" in url_clean:
-        decoded = unquote(url_clean)
-        parsed_decoded = urlparse(decoded)
-        if parsed_decoded.scheme.lower() in BLOCKED_SCHEMES:
-            raise ValueError("URL contains encoded unsafe scheme")
-
-    parsed = urlparse(url_clean)
-
-    if parsed.scheme.lower() not in ("http", "https"):
-        raise ValueError(f"Blocked scheme: '{parsed.scheme}'. Only http and https are allowed.")
-
-    hostname = parsed.hostname
-    if not hostname:
-        raise ValueError("Invalid URL: missing hostname")
-
-    # Explicit localhost hostnames
-    if hostname.lower() in ("localhost", "0.0.0.0", "127.0.0.1", "[::1]", "localhost.localdomain"):
-        raise ValueError("Access to localhost is forbidden")
-
-    # Resolve hostname to IP address and verify against blocked networks
-    try:
-        resolved_info = socket.getaddrinfo(hostname, None)
-        for _, _, _, _, sockaddr in resolved_info:
-            ip_str = sockaddr[0]
-            ip_obj = ipaddress.ip_address(ip_str)
-
-            for net in BLOCKED_NETWORKS:
-                if ip_obj in net:
-                    raise ValueError(f"Access to internal/private IP network ({ip_str}) is forbidden")
-    except socket.gaierror:
-        raise ValueError(f"DNS resolution failed for hostname: {hostname}")
-
-    return url_clean
+from ssrf_guard import resolve_safe_url, validate_url
 
 
 # Request size limiting middleware (1MB max payload)
@@ -150,15 +96,6 @@ else:
         "http://localhost:11235",
     ]
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_credentials=False,  # Security hardening: no credentials required
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Token"],
-    max_age=600,
-)
-
 # API Token Authentication Middleware
 SCRAPER_API_TOKEN = os.environ.get("SCRAPER_API_TOKEN")
 
@@ -167,9 +104,21 @@ SCRAPER_API_TOKEN = os.environ.get("SCRAPER_API_TOKEN")
 async def auth_middleware(request: Request, call_next):
     if SCRAPER_API_TOKEN and request.url.path not in ("/health", "/docs", "/openapi.json"):
         token = request.headers.get("X-API-Token")
-        if token != SCRAPER_API_TOKEN:
+        if not hmac.compare_digest(token or "", SCRAPER_API_TOKEN):
             return JSONResponse(status_code=401, content={"detail": "Unauthorized: invalid or missing X-API-Token header"})
     return await call_next(request)
+
+
+# CORS must wrap the auth middleware so 401s and preflights still receive the
+# CORS headers; adding it last makes it the outermost middleware.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,  # Security hardening: no credentials required
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Token"],
+    max_age=600,
+)
 
 
 # Input Validation Models
@@ -238,6 +187,9 @@ async def get_crawler(headless: bool = True) -> AsyncWebCrawler:
 
 async def scrape_single_url(url: str, crawler_instance: AsyncWebCrawler) -> dict:
     """Scrape a single URL securely."""
+    # Resolve and re-validate every redirect hop before handing the URL to the
+    # browser; the crawler otherwise follows 302s straight into internal IPs.
+    url = resolve_safe_url(url)
     run_config = CrawlerRunConfig(
         word_count_threshold=10,
         exclude_external_links=True,

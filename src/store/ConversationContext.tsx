@@ -3,7 +3,7 @@ import { Conversation, ChatMessage, SidebarBlockType, ProcessingStep, CodeBlock 
 import { Attachment } from '../components/AttachmentInput';
 import { forkConversation } from '../api/conversation/fork';
 import { conversationToObsidian } from '../api/conversation/serializer';
-import { loadConversationsFromVault, saveConversationToVault, isVaultConnected } from '../api/vault';
+import { loadConversationsFromVault, saveConversationToVault, deleteConversationFromVault, isVaultConnected } from '../api/vault';
 
 export interface ConversationContextType {
   conversations: Conversation[];
@@ -166,16 +166,25 @@ export function ConversationProvider({ children, initialConversations }: { child
   }, []);
 
   const deleteConversation = useCallback((id: string) => {
+    const target = conversations.find(c => c.id === id);
     setConversations(prev => prev.filter(c => c.id !== id));
     if (activeConversationId === id) {
       setActiveConversationId(conversations.find(c => c.id !== id)?.id || null);
     }
+    // The local state is immediate, but the vault copy (and trash) must be
+    // removed too, otherwise the conversation comes back on reload/sync.
+    if (target && isVaultConnected()) {
+      deleteConversationFromVault(target).catch(console.error);
+    }
   }, [activeConversationId, conversations]);
 
   const clearAllConversations = useCallback(() => {
+    if (isVaultConnected()) {
+      conversations.forEach(c => deleteConversationFromVault(c).catch(console.error));
+    }
     setConversations([]);
     setActiveConversationId(null);
-  }, []);
+  }, [conversations]);
 
   const clearConversationMessages = useCallback((id: string) => {
     setConversations(prev => prev.map(c => {

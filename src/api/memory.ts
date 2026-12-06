@@ -80,6 +80,8 @@ export async function getLastMemoryTimestamp(): Promise<number> {
 }
 
 let memoryIntervalId: number | null = null;
+let memoryTimeoutId: number | null = null;
+let memoryAbortController: AbortController | null = null;
 let isProcessingMemory = false;
 
 // ==================== Working Memory Buffer ====================
@@ -255,10 +257,12 @@ export function startMemoryProcessor(
 
   if (!settings.enabled || !settings.modelId || !settings.provider) return;
 
+  memoryAbortController = new AbortController();
   const intervalMs = settings.intervalMinutes * 60 * 1000;
   const randomOffset = Math.random() * intervalMs * 0.5;
 
-  memoryIntervalId = window.setTimeout(() => {
+  memoryTimeoutId = window.setTimeout(() => {
+    memoryTimeoutId = null;
     processMemory(conversations, settings);
     memoryIntervalId = window.setInterval(() => {
       processMemory(conversations, settings);
@@ -267,6 +271,12 @@ export function startMemoryProcessor(
 }
 
 export function stopMemoryProcessor(): void {
+  memoryAbortController?.abort();
+  memoryAbortController = null;
+  if (memoryTimeoutId) {
+    clearTimeout(memoryTimeoutId);
+    memoryTimeoutId = null;
+  }
   if (memoryIntervalId) {
     clearInterval(memoryIntervalId);
     memoryIntervalId = null;
@@ -311,7 +321,9 @@ Format your response as a JSON array with this structure:
 Conversation:
 ${context}`;
 
-    const result = await nonStreamChatCompletion(
+    if (memoryAbortController?.signal.aborted) return;
+
+    const { content } = await nonStreamChatCompletion(
       settings.provider,
       settings.baseUrl,
       settings.modelId,
@@ -319,10 +331,12 @@ ${context}`;
       prompt,
       0.3,
       2000,
-      settings.apiKey
+      settings.apiKey,
+      undefined,
+      { signal: memoryAbortController?.signal }
     );
 
-    const jsonMatch = result.match(/\[[\s\S]*\]/);
+    const jsonMatch = content.match(/\[[\s\S]*\]/);
     if (!jsonMatch) {
       isProcessingMemory = false;
       return;
@@ -346,6 +360,7 @@ ${context}`;
       await saveMemoryEntry(memoryEntry);
     }
   } catch (err) {
+    if (memoryAbortController?.signal.aborted) return;
     console.error('Memory processing failed:', err);
   } finally {
     isProcessingMemory = false;

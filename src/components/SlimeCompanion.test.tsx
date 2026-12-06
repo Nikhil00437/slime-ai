@@ -1,8 +1,13 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { SlimeCompanion } from './SlimeCompanion';
 
 describe('SlimeCompanion component', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   it('renders with default accessibility label', () => {
     render(<SlimeCompanion />);
     const mascot = screen.getByLabelText(/Slime AI Companion Mascot/i);
@@ -15,6 +20,25 @@ describe('SlimeCompanion component', () => {
     fireEvent.click(mascot);
     const bubble = screen.getByTestId('slime-dialogue-bubble');
     expect(bubble).toBeInTheDocument();
+  });
+
+  it('clears pending quote and squish timers on unmount', () => {
+    vi.useFakeTimers();
+    const { unmount } = render(<SlimeCompanion />);
+    fireEvent.click(screen.getByLabelText(/Slime AI Companion Mascot/i));
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('clears the pending blink timer on unmount', () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const { unmount } = render(<SlimeCompanion />);
+    act(() => {
+      vi.advanceTimersByTime(3600);
+    });
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('renders speech bubble with custom bubble placement', () => {

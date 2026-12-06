@@ -6,7 +6,9 @@
  * `beforeEach` to avoid cross-test bleed. The IndexedDB-backed
  * functions are covered by the integration harness, not here.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { nonStreamChatCompletion } from './providers';
+import type { Conversation } from '../types';
 import {
   addToWorkingMemory,
   clearWorkingMemory,
@@ -20,7 +22,12 @@ import {
   searchWorkingMemory,
   setWorkingMemorySettings,
   extractMemoryKeywords,
+  startMemoryProcessor,
+  stopMemoryProcessor,
+  type MemorySettings,
 } from './memory';
+
+vi.mock('./providers', () => ({ nonStreamChatCompletion: vi.fn() }));
 
 describe('memory — working memory buffer', () => {
   beforeEach(() => {
@@ -115,5 +122,75 @@ describe('memory — settings persistence', () => {
     const reloaded = loadMemorySettings();
     expect(reloaded.enabled).toBe(true);
     expect(reloaded.intervalMinutes).toBe(42);
+  });
+});
+
+describe('memory processor timers', () => {
+  const settings: MemorySettings = {
+    enabled: true,
+    intervalMinutes: 60,
+    modelId: 'test-model',
+    provider: 'openai',
+    baseUrl: 'http://localhost:1234',
+    apiKey: 'test-key',
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0.9);
+  });
+
+  afterEach(() => {
+    stopMemoryProcessor();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('does not start the interval when stopped before the first tick', async () => {
+    const intervalSpy = vi.spyOn(window, 'setInterval');
+
+    startMemoryProcessor(() => [], settings);
+    stopMemoryProcessor();
+
+    // The first tick is offset up to half the interval; advance past it.
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+
+    expect(intervalSpy).not.toHaveBeenCalled();
+  });
+
+  it('aborts the in-flight memory completion when stopped', async () => {
+    const pending = new Promise<{
+      content: string;
+      usage: { inputTokens: number; outputTokens: number; totalTokens: number };
+    }>(() => {});
+    vi.mocked(nonStreamChatCompletion).mockReturnValue(pending);
+
+    const conversations = [{
+      id: 'c1',
+      title: 'Test',
+      messages: [{
+        id: 'm1',
+        role: 'user',
+        content: 'remember this',
+        timestamp: Date.now(),
+        model: 'test-model',
+        provider: 'openai',
+      }],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      modelId: 'test-model',
+      provider: 'openai',
+    }] as Conversation[];
+
+    startMemoryProcessor(() => conversations, settings);
+    await vi.advanceTimersByTimeAsync(2_000_000);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(nonStreamChatCompletion).toHaveBeenCalledTimes(1);
+    const options = vi.mocked(nonStreamChatCompletion).mock.calls[0].at(-1) as { signal?: AbortSignal };
+    expect(options?.signal?.aborted).toBe(false);
+
+    stopMemoryProcessor();
+    expect(options?.signal?.aborted).toBe(true);
   });
 });

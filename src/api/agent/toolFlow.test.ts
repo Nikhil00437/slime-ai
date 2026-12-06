@@ -12,6 +12,7 @@ import {
   decideToolFlowBatch,
   getToolsRequiringApproval,
   applyToolRules,
+  withEnabledTools,
   type ToolFlowDecision,
 } from './toolFlow';
 import type { ToolSettings } from '../../types';
@@ -157,5 +158,42 @@ describe('applyToolRules', () => {
     const merged = applyToolRules(base, {});
     expect(merged.bash).toEqual(base.bash);
     expect(merged.bash?.rule).toBeUndefined();
+  });
+});
+
+describe('tool enablement', () => {
+  it('denies a disabled tool even when its rule is allow', () => {
+    const decision = decideToolFlow('run_code', {
+      run_code: {
+        enabled: false,
+        requiresVault: false,
+        description: 'Run code',
+        category: 'utility',
+        rule: 'allow',
+      },
+    });
+    expect(decision.kind).toBe('denied');
+    if (decision.kind === 'denied') {
+      expect(decision.reason).toContain('disabled by the user');
+    }
+  });
+
+  it('batch-denies when any tool is disabled', () => {
+    const decision = decideToolFlowBatch(['calculate', 'run_code'], {
+      calculate: { enabled: true, requiresVault: false, description: '', category: 'utility' },
+      run_code: { enabled: false, requiresVault: false, description: 'Run code', category: 'utility' },
+    });
+    expect(decision.kind).toBe('denied');
+  });
+
+  it('withEnabledTools marks only disabled tools and leaves the rest untouched', () => {
+    const base = {
+      run_code: { enabled: true, requiresVault: false, description: 'Run', category: 'utility' as const },
+      calculate: { enabled: true, requiresVault: false, description: 'Calc', category: 'utility' as const },
+    };
+    const merged = withEnabledTools(base, { run_code: false, calculate: true });
+    expect(merged.run_code?.enabled).toBe(false);
+    expect(merged.calculate?.enabled).toBe(true);
+    expect(base.run_code?.enabled).toBe(true);
   });
 });

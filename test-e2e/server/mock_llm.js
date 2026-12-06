@@ -22,7 +22,7 @@ import { URL } from 'node:url';
 
 export class MockLlmServer {
   constructor(options = {}) {
-    this.port = options.port || 11434;
+    this.port = options.port ?? 11434;
     this.host = options.host || '127.0.0.1';
     this.defaultChunkDelayMs = options.chunkDelayMs ?? 15;
     this.server = null;

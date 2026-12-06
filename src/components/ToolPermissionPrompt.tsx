@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 
 interface ToolCall {
+  id: string;
   name: string;
   args: Record<string, any>;
 }
@@ -38,7 +39,7 @@ export const ToolPermissionPrompt: React.FC<ToolPermissionPromptProps> = ({
   const [countdown, setCountdown] = useState(autoApproveTimeout);
   const [selectedTools, setSelectedTools] = useState<Set<string>>(() => {
     const initial = new Set<string>();
-    pendingTools.forEach(t => initial.add(t.name));
+    pendingTools.forEach(t => initial.add(t.id));
     return initial;
   });
 
@@ -53,13 +54,13 @@ export const ToolPermissionPrompt: React.FC<ToolPermissionPromptProps> = ({
     return () => clearTimeout(timer);
   }, [countdown, onDeny]);
 
-  const toggleTool = useCallback((toolName: string) => {
+  const toggleTool = useCallback((toolId: string) => {
     setSelectedTools(prev => {
       const next = new Set(prev);
-      if (next.has(toolName)) {
-        next.delete(toolName);
+      if (next.has(toolId)) {
+        next.delete(toolId);
       } else {
-        next.add(toolName);
+        next.add(toolId);
       }
       return next;
     });
@@ -117,12 +118,12 @@ export const ToolPermissionPrompt: React.FC<ToolPermissionPromptProps> = ({
         <div className="space-y-2 mb-6 max-h-[240px] overflow-y-auto">
           {pendingTools.map((tool, idx) => {
             const risk = getToolRisk(tool.name);
-            const isSelected = selectedTools.has(tool.name);
+            const isSelected = selectedTools.has(tool.id);
             
             return (
               <button
                 key={idx}
-                onClick={() => toggleTool(tool.name)}
+                onClick={() => toggleTool(tool.id)}
                 className={`w-full p-3 rounded-lg border flex items-start gap-3 text-left transition-all ${
                   isSelected
                     ? 'border-green-500/50 bg-green-500/10'

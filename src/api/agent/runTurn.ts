@@ -26,6 +26,7 @@ import {
   type ToolFlowDecision,
 } from './toolFlow';
 import type { RetryConfig } from '../retry';
+import type { TokenUsage } from '../providers';
 import type {
   ChatMessage,
   CodeBlock,
@@ -59,7 +60,7 @@ export interface AssistantMessageDraft {
   toolCalls?: ToolCall[];
   isStreaming: boolean;
   responseTime?: number;
-  usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
+  usage?: TokenUsage;
   error?: string;
 }
 
@@ -97,19 +98,20 @@ export interface TurnEmitter {
    * user's choice. The React side mounts `ToolPermissionPrompt`; the
    * orchestrator waits for the user to click Approve or Deny.
    *
-   * - `approvedTools` — the subset of `toolCalls` the user approved
-   *   (empty if the user denied all or the prompt timed out).
+   * - `approvedToolIds` — ids of the approved tool calls (empty if the
+   *   user denied all or the prompt timed out). Names are not enough:
+   *   a batch can contain several calls to the same tool.
    */
   requestToolApproval(input: {
     toolCalls: Array<{ id: string; name: string; args: unknown }>;
     reason: string;
-  }): Promise<{ approvedTools: string[] }>;
+  }): Promise<{ approvedToolIds: string[] }>;
 }
 
 export interface StreamChatCallbacks {
   onChunk: (text: string) => void;
   onToolCalls?: (deltas: ToolCallDelta[]) => void;
-  onComplete: (usage?: { inputTokens: number; outputTokens: number; totalTokens: number }) => Promise<void> | void;
+  onComplete: (usage?: TokenUsage) => Promise<void> | void;
   onError: (err: string) => void;
 }
 
@@ -146,7 +148,7 @@ export interface RetryDeps {
 
 export interface MemoryDeps {
   shouldExtractMemory: (userContent: string) => boolean;
-  extractAndSaveUserInfo: (userContent: string, assistantContent: string) => Promise<void>;
+  extractAndSaveUserInfo: (userContent: string, assistantContent: string) => Promise<TokenUsage | void>;
 }
 
 export interface RunTurnInput {
@@ -240,6 +242,8 @@ export async function runTurn(
 
     lastError = '';
     let attemptFailed = false;
+    let streamCompleted = false;
+    let toolsStarted = false;
 
     // Reset stream closure state for a fresh attempt if retrying
     if (attempt > 0) {
@@ -263,7 +267,9 @@ export async function runTurn(
       });
 
       if (retryDelay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, retryDelay));
+        // Wake immediately if the user stops the turn; otherwise they would
+        // wait out the full backoff before the existing abort check below.
+        await waitWithAbort(retryDelay, input.signal);
       }
       if (input.signal.aborted) break;
     }
@@ -349,6 +355,12 @@ export async function runTurn(
             }
           },
           onComplete: async (usage) => {
+            // A late onError (e.g. the inactivity watchdog) must not turn a
+            // stream that then completes successfully into a retry: that
+            // would re-issue the request and re-run any tools already executed.
+            streamCompleted = true;
+            attemptFailed = false;
+            lastError = '';
             const responseTime = Date.now() - requestStartTime;
             const parsed = parseStreamContent(assistantResponseContent);
 
@@ -369,14 +381,6 @@ export async function runTurn(
             }
             blockState = reduceBlockState(blockState, { type: 'stream-end' });
 
-            deps.emitter.patchAssistantMessage({
-              content: parsed.content,
-              assistantSidebar: blockState,
-              isStreaming: false,
-              responseTime,
-              usage,
-            });
-
             // Collect tool calls: native first, markdown fallback.
             let parsedToolCalls: ToolCall[] = [];
             if (accumulatedToolCalls.size > 0) {
@@ -390,7 +394,40 @@ export async function runTurn(
               parsedToolCalls = parseMarkdownToolCalls(assistantResponseContent, deps.generateId);
             }
 
+            // Memory extraction on the final (no-tool) turn. Await it so the
+            // extraction's tokens are charged to this turn's message usage.
+            let memoryUsage: TokenUsage | undefined;
+            const lastUserMessage = [...input.messages]
+              .reverse()
+              .find((m) => m.role === 'user');
+            if (
+              lastUserMessage &&
+              parsedToolCalls.length === 0 &&
+              deps.memory.shouldExtractMemory(lastUserMessage.content)
+            ) {
+              memoryUsage = await deps.memory
+                .extractAndSaveUserInfo(lastUserMessage.content, parsed.content)
+                .catch(() => undefined);
+            }
+
+            const totalUsage = usage && memoryUsage
+              ? {
+                  inputTokens: usage.inputTokens + memoryUsage.inputTokens,
+                  outputTokens: usage.outputTokens + memoryUsage.outputTokens,
+                  totalTokens: usage.totalTokens + memoryUsage.totalTokens,
+                }
+              : memoryUsage || usage;
+
+            deps.emitter.patchAssistantMessage({
+              content: parsed.content,
+              assistantSidebar: blockState,
+              isStreaming: false,
+              responseTime,
+              usage: totalUsage,
+            });
+
             if (parsedToolCalls.length > 0 && !input.signal.aborted) {
+              toolsStarted = true;
               await executeToolCallsAndRecurse(
                 parsedToolCalls,
                 input,
@@ -400,16 +437,6 @@ export async function runTurn(
               );
             } else {
               deps.emitter.setLoading(false);
-
-              // Memory extraction on the final user message.
-              const lastUserMessage = [...input.messages]
-                .reverse()
-                .find((m) => m.role === 'user');
-              if (lastUserMessage && deps.memory.shouldExtractMemory(lastUserMessage.content)) {
-                deps.memory
-                  .extractAndSaveUserInfo(lastUserMessage.content, parsed.content)
-                  .catch(() => {});
-              }
             }
           },
           onError: (err) => {
@@ -421,12 +448,37 @@ export async function runTurn(
         nativeTools: input.nativeTools,
       });
 
+      if (input.signal.aborted) {
+        // The user stopped the turn (or a new one started). Do not retry or
+        // surface an error; keep the partial response already on screen.
+        deps.emitter.patchAssistantMessage({ id: input.assistantMessageId, isStreaming: false });
+        deps.emitter.setLoading(false);
+        return { finished: false, loopCount: input.loopCount };
+      }
+
       if (!attemptFailed && !lastError) {
         // Success — break out of retry loop.
         break;
       }
     } catch (err) {
+      if (input.signal.aborted) {
+        deps.emitter.patchAssistantMessage({ id: input.assistantMessageId, isStreaming: false });
+        deps.emitter.setLoading(false);
+        return { finished: false, loopCount: input.loopCount };
+      }
       const message = err instanceof Error ? err.message : String(err);
+      if (streamCompleted && toolsStarted) {
+        // The stream completed and tools may already have run. Retrying
+        // would re-execute them, so surface the failure instead of looping.
+        deps.emitter.patchAssistantMessage({
+          id: input.assistantMessageId,
+          isStreaming: false,
+          error: message,
+        });
+        deps.emitter.setError(message);
+        deps.emitter.setLoading(false);
+        return { finished: false, loopCount: input.loopCount };
+      }
       lastError = message;
       attemptFailed = true;
     }
@@ -453,6 +505,41 @@ export async function runTurn(
 }
 
 // ==================== Internals ====================
+
+/**
+ * Wait for a delay but resolve early if the signal aborts.
+ *
+ * Used for retry backoff so Stop takes effect immediately instead of making
+ * the caller wait out the full backoff before the abort check.
+ */
+export function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout>;
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+
+    timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function formatDeniedResult(toolName: string, decision: ToolFlowDecision | undefined): string {
+  if (decision?.kind === 'denied') {
+    const label = decision.reason.includes('disabled by the user') ? 'denied by user' : 'denied by policy';
+    return `[${label}] ${decision.reason} and was not executed.`;
+  }
+  return `[denied by user] ${toolName} requires user approval and was not executed.`;
+}
 
 /**
  * Execute the parsed tool calls in parallel, append their results to the
@@ -482,7 +569,7 @@ async function executeToolCallsAndRecurse(
   const approvalCalls: ToolCall[] = parsedToolCalls.filter(
     (tc) => decisions.get(tc.function.name)?.kind === 'needs-approval',
   );
-  const approvalCallNames = new Set(approvalCalls.map((tc) => tc.function.name));
+  const approvalCallIds = new Set(approvalCalls.map((tc) => tc.id));
 
   let approvedToolCalls: ToolCall[] = parsedToolCalls;
   if (approvalCalls.length > 0 && !input.signal.aborted) {
@@ -490,7 +577,7 @@ async function executeToolCallsAndRecurse(
       decisions.get(approvalCalls[0]!.function.name)?.kind === 'needs-approval'
         ? (decisions.get(approvalCalls[0]!.function.name) as { reason: string }).reason
         : undefined;
-    const { approvedTools } = await deps.emitter.requestToolApproval({
+    const { approvedToolIds } = await deps.emitter.requestToolApproval({
       toolCalls: approvalCalls.map((tc) => {
         let parsedArgs: unknown = {};
         try {
@@ -502,10 +589,10 @@ async function executeToolCallsAndRecurse(
       }),
       reason: firstReason,
     });
-    const approvedSet = new Set(approvedTools);
+    const approvedIdSet = new Set(approvedToolIds);
     // Calls not in the approval group (rule `allow`, no flag) always run.
     approvedToolCalls = parsedToolCalls.filter(
-      (tc) => !approvalCallNames.has(tc.function.name) || approvedSet.has(tc.function.name),
+      (tc) => !approvalCallIds.has(tc.id) || approvedIdSet.has(tc.id),
     );
   }
 
@@ -516,15 +603,13 @@ async function executeToolCallsAndRecurse(
   // Tools that did NOT get approval become "denied" tool results. This
   // keeps the LLM in the loop (it sees what it asked for and what was
   // blocked) without the side effect of executing them.
-  const approvedSetFinal = new Set(approvedToolCalls.map((tc) => tc.function.name));
+  const approvedIdSetFinal = new Set(approvedToolCalls.map((tc) => tc.id));
   const deniedResults: ToolResultMessage[] = parsedToolCalls
-    .filter((tc) => !approvedSetFinal.has(tc.function.name))
+    .filter((tc) => !approvedIdSetFinal.has(tc.id))
     .map((tc) => ({
       id: deps.generateId(),
       role: 'tool' as const,
-      content: policyBlockedNames.has(tc.function.name)
-        ? `[denied by policy] ${tc.function.name} is blocked by your tool rules and was not executed.`
-        : `[denied by user] ${tc.function.name} requires user approval and was not executed.`,
+      content: formatDeniedResult(tc.function.name, decisions.get(tc.function.name)),
       model: input.modelId,
       provider: input.modelProvider,
       timestamp: Date.now(),
@@ -586,12 +671,13 @@ async function executeToolCallsAndRecurse(
 
   // Update sidebar with completed steps. The state machine sets
   // activeBlock to 'processing' (the most-recent completed tool wins).
+  const resultByCallId = new Map(results.map((r) => [r.toolCallId, r]));
   const completedSteps: ProcessingStep[] = parsedToolCalls.map((tc, i) => ({
     id: tc.id || `step-${i}`,
     name: tc.function.name,
     status: 'completed' as const,
     input: tc.function.arguments,
-    output: results[i]?.content || '',
+    output: resultByCallId.get(tc.id)?.content || '',
     endTime: Date.now(),
   }));
   const finalState = reduceBlockState(blockState, {

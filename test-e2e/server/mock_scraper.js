@@ -17,7 +17,7 @@ import { URL } from 'node:url';
 
 export class MockScraperServer {
   constructor(options = {}) {
-    this.port = options.port || 11235;
+    this.port = options.port ?? 11235;
     this.host = options.host || '127.0.0.1';
     this.server = null;
 

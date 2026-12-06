@@ -50,17 +50,11 @@ const BLOCKED_IPV4_RANGES: IpRange[] = [
   // 192.168.0.0/16 — RFC 1918 private
   { network: 0xc0a80000, broadcast: 0xc0a8ffff },
   // 100.64.0.0/10 — carrier-grade NAT (RFC 6598)
-  { network: 0x40400000, broadcast: 0x407fffff },
+  { network: 0x64400000, broadcast: 0x647fffff },
 ];
 
 /** IPv4 address in dotted-quad form. */
 const IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
-
-/** IPv6 unique-local prefix (`fc` or `fd` as the first 2 hex chars). */
-const FC_FD_RE = /^(fc|fd)[0-9a-f]/;
-
-/** IPv6 link-local prefix (`fe8`..`feb` as the first 3 hex chars). */
-const FE8_FEB_RE = /^fe[89ab][0-9a-f]/;
 
 /**
  * Parse a dotted-quad IPv4 address into a 32-bit integer, or `null`
@@ -89,28 +83,88 @@ function isBlockedIpv4(addr: number): boolean {
 }
 
 /**
+ * Expand a literal IPv6 address (optionally with a trailing dotted-quad
+ * tail) into eight 16-bit groups. Returns null if the input is not a
+ * valid IPv6 address. Handles zone IDs (`fe80::1%eth0`) by ignoring the
+ * zone, and embedded IPv4 (`::ffff:127.0.0.1`, `2001:db8::192.0.2.1`).
+ */
+function expandIpv6(addr: string): number[] | null {
+  let s = addr.toLowerCase().trim();
+  const zone = s.indexOf('%');
+  if (zone !== -1) s = s.slice(0, zone);
+
+  const v4Tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (v4Tail) {
+    const v4 = parseIpv4(v4Tail[1]);
+    if (v4 === null) return null;
+    const high = ((v4 >>> 16) & 0xffff).toString(16);
+    const low = (v4 & 0xffff).toString(16);
+    s = `${s.slice(0, v4Tail.index)}${high}:${low}`;
+  }
+
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+
+  const parseGroup = (part: string): number[] => {
+    if (part === '') return [];
+    return part.split(':').map((group) => {
+      if (!/^[0-9a-f]{1,4}$/.test(group)) return NaN;
+      return parseInt(group, 16);
+    });
+  };
+
+  const left = parseGroup(halves[0]);
+  const right = halves.length === 2 ? parseGroup(halves[1]) : [];
+  if (left.some((n) => !Number.isFinite(n)) || right.some((n) => !Number.isFinite(n))) {
+    return null;
+  }
+
+  if (halves.length === 2) {
+    const missing = 8 - left.length - right.length;
+    if (missing < 0) return null;
+    return [...left, ...Array<number>(missing).fill(0), ...right];
+  }
+  if (left.length !== 8) return null;
+  return left;
+}
+
+/**
  * Test whether an IPv6 address (already unwrapped from `[...]`) is in
- * a private/reserved range we block. We only check the most common
- * cases relevant to the SSRF threat model:
- *   - `::1` — loopback
+ * a private/reserved range we block:
+ *   - `::` and `::1` — unspecified / loopback
  *   - `fc00::/7` — unique local (fc.. and fd..)
  *   - `fe80::/10` — link-local
+ *   - `::ffff:0:0/96` — IPv4-mapped (the tail is checked as IPv4)
+ *   - `::/96` — IPv4-compatible (the tail is checked as IPv4)
  *
- * Anything outside these (including the unspecified `::`, public v6,
- * and v4-mapped v6) is allowed; v4-mapped v6 is checked separately.
+ * Anything outside these (public v6) is allowed.
  */
 function isBlockedIpv6(addr: string): boolean {
-  const lower = addr.toLowerCase();
-  // Loopback
-  if (lower === '::1' || lower === '0:0:0:0:0:0:0:1') return true;
-  // Unique local (fc00::/7) — the first 7 bits are 1111110, so the
-  // first byte is 0xFC or 0xFD. The first 2 hex chars are `fc` or `fd`.
-  if (FC_FD_RE.test(lower)) return true;
-  // Link-local (fe80::/10) — first 10 bits are 1111111010, so the
-  // first byte is 0xFE and the high 2 bits of the second byte are 10.
-  // In hex, the first 2 bytes are fe80..febf, so the first 3 chars
-  // are fe8..feb.
-  if (FE8_FEB_RE.test(lower)) return true;
+  const groups = expandIpv6(addr);
+  if (groups === null) {
+    // Fail closed on anything that looks like IPv6 but cannot be parsed.
+    return addr.includes(':');
+  }
+
+  if (groups.every((g) => g === 0)) return true; // ::
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return true; // ::1
+
+  // Unique local (fc00::/7)
+  if ((groups[0] & 0xfe00) === 0xfc00) return true;
+  // Link-local (fe80::/10)
+  if ((groups[0] & 0xffc0) === 0xfe80) return true;
+
+  const embeddedV4 = (high: number, low: number) =>
+    isBlockedIpv4((((high & 0xffff) << 16) | (low & 0xffff)) >>> 0);
+
+  // IPv4-mapped (::ffff:0:0/96)
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return embeddedV4(groups[6], groups[7]);
+  }
+  // IPv4-compatible (::/96), excluding :: and ::1 handled above
+  if (groups.slice(0, 6).every((g) => g === 0) && groups[5] === 0) {
+    return embeddedV4(groups[6], groups[7]);
+  }
   return false;
 }
 
@@ -137,7 +191,9 @@ export function isPublicHttpUrl(url: string): boolean {
     }
     const host = (parsed.hostname || '').trim();
     if (!host) return false;
-    const lower = host.toLowerCase();
+    // DNS root trailing dot: "localhost." still resolves to localhost.
+    const lower = host.toLowerCase().replace(/\.+$/, '');
+    if (!lower) return false;
     // Reserved hostnames (no DNS lookup needed)
     if (lower === 'localhost' || lower === 'metadata' ||
         lower === 'metadata.google.internal') {

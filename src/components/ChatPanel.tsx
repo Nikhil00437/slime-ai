@@ -20,6 +20,7 @@ import { SlimeCompanion } from './SlimeCompanion';
 import { SlimeDoodle } from './art/SlimeDoodles';
 import { useCompanionMood } from '../utils/companionMood';
 import { slimeAudio } from '../utils/slimeAudio';
+import { buildPrintDocument } from '../utils/printHtml';
 import {
   Send,
   Square,
@@ -142,7 +143,7 @@ function getToolCallDisplay(tc: ToolCall): ToolDisplay {
     // Ignore parse error
   }
 
-  if (name === 'bash' || name === 'pw_run') {
+  if (name === 'bash') {
     const cmd = args.CommandLine || '';
     return {
       action: cmd ? `Run command '${cmd.slice(0, 45)}${cmd.length > 45 ? '...' : ''}'` : 'Run command',
@@ -215,7 +216,7 @@ function summarizeToolMessages(toolMessages: ChatMessage[], allMessages: ChatMes
     const tc = findToolCall(msg.toolCallId || '', allMessages);
     if (tc) {
       const name = tc.function.name;
-      if (name === 'bash' || name === 'pw_run') {
+      if (name === 'bash') {
         commandCount++;
       } else if (name === 'read_file' || name === 'view_file') {
         viewCount++;
@@ -2307,9 +2308,7 @@ return (
                         if (md) {
                           const printWindow = window.open('', '_blank');
                           if (printWindow) {
-                            printWindow.document.write(
-                              `<html><head><title>${activeConversation.title}</title></head><body><pre>${md}</pre></body></html>`
-                            );
+                            printWindow.document.write(buildPrintDocument(activeConversation.title, md));
                             printWindow.document.close();
                             printWindow.print();
                           }

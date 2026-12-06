@@ -10,13 +10,15 @@
  * - Vault traversal edge cases
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   handleToolExecution,
   executeToolWithSettings,
   cancelToolExecution,
   executeToolsParallel,
   safeMathEval,
+  fetchUrl,
+  codeSearchExa,
   TOOL_DEFINITIONS,
   AVAILABLE_TOOLS,
   getEnabledTools,
@@ -25,6 +27,12 @@ import {
 describe('Adversarial Stress Testing: Tool Dispatcher Engine', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   describe('safeMathEval edge cases & security defenses', () => {
@@ -114,7 +122,174 @@ describe('Adversarial Stress Testing: Tool Dispatcher Engine', () => {
       expect(result).toBeDefined();
     }, 15000);
 
-    it('returns error when unknown tool name is passed', async () => {
+    it('clears the previous attempt timeout before retrying', async () => {
+      vi.useFakeTimers();
+      const fetchUrl = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('first failure'))
+        .mockResolvedValueOnce('ok');
+      const promise = executeToolWithSettings(
+        'web_fetch',
+        { url: 'https://example.com' },
+        { timeout: 10000, maxRetries: 1, retryBackoff: 0 },
+        undefined,
+        undefined,
+        { fetchUrl }
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      const result = await promise;
+
+      expect(result).toBe('ok');
+      expect(fetchUrl).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('cancels all active parallel tool attempts', async () => {
+      const aborted = new Set<AbortController>();
+      vi.spyOn(AbortController.prototype, 'abort').mockImplementation(function (this: AbortController) {
+        aborted.add(this);
+      });
+
+      let release: () => void = () => {};
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const seams = { fetchUrl: () => pending };
+
+      const first = executeToolWithSettings(
+        'web_fetch',
+        { url: 'https://example.com' },
+        { timeout: 10000, maxRetries: 0 },
+        undefined,
+        undefined,
+        seams
+      );
+      const second = executeToolWithSettings(
+        'web_fetch',
+        { url: 'https://example.org' },
+        { timeout: 10000, maxRetries: 0 },
+        undefined,
+        undefined,
+        seams
+      );
+
+      cancelToolExecution();
+      expect(aborted.size).toBe(2);
+
+      release();
+      await Promise.all([first, second]);
+    });
+
+    it('passes the attempt signal to seams so cancellation can abort in-flight work', async () => {
+      let observed: AbortSignal | undefined;
+      const seams = {
+        fetchUrl: (_url: string, _maxLength?: number, signal?: AbortSignal) => {
+          observed = signal;
+          return new Promise<never>((_resolve, reject) => {
+            const fail = () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            };
+            if (signal?.aborted) {
+              fail();
+              return;
+            }
+            signal?.addEventListener('abort', fail, { once: true });
+          });
+        },
+      };
+
+      const promise = executeToolWithSettings(
+        'web_fetch',
+        { url: 'https://example.com' },
+        { timeout: 5000, maxRetries: 0 },
+        undefined,
+        undefined,
+        seams
+      );
+
+      await Promise.resolve();
+      expect(observed?.aborted).toBe(false);
+
+      cancelToolExecution();
+      const result = await promise;
+
+      expect(result).toEqual({ error: 'Tool execution cancelled or timed out' });
+      expect(observed?.aborted).toBe(true);
+    });
+
+    it('stops retrying when cancelled during backoff', async () => {
+      vi.useFakeTimers();
+      const fetchUrl = vi.fn().mockRejectedValue(new Error('boom'));
+      const promise = executeToolWithSettings(
+        'web_fetch',
+        { url: 'https://example.com' },
+        { timeout: 10000, maxRetries: 1, retryBackoff: 1000 },
+        undefined,
+        undefined,
+        { fetchUrl }
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      cancelToolExecution();
+      await vi.advanceTimersByTimeAsync(1000);
+
+      await expect(promise).resolves.toEqual({ error: 'Tool execution cancelled or timed out' });
+      expect(fetchUrl).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates cancellation into the real fetch implementation', async () => {
+      const abortError = new Error('Aborted');
+      abortError.name = 'AbortError';
+      const fetchMock = vi.fn((_url: string, options: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(abortError), { once: true });
+        })
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const controller = new AbortController();
+      const promise = fetchUrl('https://example.com', 1000, controller.signal);
+      await Promise.resolve();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(false);
+
+      controller.abort();
+      await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    });
+
+  it('aborts the real Exa code search when the signal fires', async () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); },
+      removeItem: (key: string) => { store.delete(key); },
+      clear: () => store.clear(),
+    });
+    store.set('exa_api_key', 'test-key');
+    const abortError = new Error('Aborted');
+    abortError.name = 'AbortError';
+    const fetchMock = vi.fn((_url: string, options: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        options.signal?.addEventListener('abort', () => reject(abortError), { once: true });
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const controller = new AbortController();
+    const promise = codeSearchExa('test query', 1000, controller.signal);
+    await Promise.resolve();
+    controller.abort();
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+  });
+
+  it('returns error when unknown tool name is passed', async () => {
       const result = await handleToolExecution('non_existent_tool_123', {});
       expect(result).toHaveProperty('error');
     });

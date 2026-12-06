@@ -6,6 +6,7 @@ import {
   markdownToConversation,
   conversationToMarkdown,
   conversationToObsidian,
+  conversationFileName,
 } from '../src/api/conversation/serializer';
 import {
   assertConversationValid,
@@ -200,11 +201,14 @@ describe('Vault Fixtures & Serializer Suite', () => {
       }).not.toThrow();
     });
 
-    it('parses path_traversal_id.md and allows safe ID extraction for sanitizer validation', () => {
+    it('parses path_traversal_id.md but rejects its id when used as a vault filename', () => {
       const content = loadFixture('path_traversal_id.md');
       const conv = markdownToConversation(content, 'path_traversal_id.md');
       expect(conv).not.toBeNull();
       expect(conv!.id).toBe('../../../etc/passwd');
+      // The parser is a low-level format reader; the vault filename guard is
+      // what must fail closed so the id cannot escape the chats/ directory.
+      expect(() => conversationFileName(conv!)).toThrow(/Invalid conversation id/);
     });
   });
 });

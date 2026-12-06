@@ -418,7 +418,31 @@ export function markdownToConversation(
   }
 }
 
+const MAX_CONVERSATION_ID_LENGTH = 128;
+
+/**
+ * Conversation IDs become a single component of a vault file name. Reject
+ * path separators, control characters, and "."/".." so an imported or
+ * crafted conversation cannot escape the chats/ directory.
+ */
+export function isSafeConversationId(id: unknown): id is string {
+  if (typeof id !== 'string') return false;
+  if (id.length === 0 || id.length > MAX_CONVERSATION_ID_LENGTH) return false;
+  if (id === '.' || id === '..') return false;
+  if (id.includes('/') || id.includes('\\')) return false;
+  return !/[\u0000-\u001f\u007f]/.test(id);
+}
+
+export function assertSafeConversationId(id: unknown): asserts id is string {
+  if (!isSafeConversationId(id)) {
+    throw new Error(
+      'Invalid conversation id: must be 1-128 characters and must not contain "/", "\\", or control characters.',
+    );
+  }
+}
+
 export function conversationFileName(conv: Conversation): string {
+  assertSafeConversationId(conv.id);
   return `${formatDate(conv.createdAt)}-${conv.id}.md`;
 }
 

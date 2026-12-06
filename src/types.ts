@@ -815,10 +815,6 @@ export const TOOL_SETTINGS: Record<string, ToolSettings> = {
   run_code: { enabled: true, requiresVault: false, description: "Execute JavaScript/TypeScript in a sandboxed Web Worker", category: 'utility', requiresApproval: true },
   codesearch: { enabled: true, requiresVault: false, description: "Search code using Exa Code API", category: 'web' },
   bash: { enabled: true, requiresVault: false, description: "Execute bash command", category: 'utility', requiresApproval: true },
-  // Playwright CLI browser automation
-  pw_browser: { enabled: true, requiresVault: false, description: "Playwright CLI browser automation (navigate, click, type, extract)", category: 'web' },
-  pw_run: { enabled: true, requiresVault: false, description: "Run Playwright CLI command", category: 'web' },
-
   // ── Cognee Knowledge Graph Tools ─────────────────────────────────
   cognee_search: { enabled: true, requiresVault: false, description: "Query the Cognee knowledge graph using semantic search", category: 'web' },
   cognee_add: { enabled: true, requiresVault: false, description: "Add text to the Cognee knowledge graph (ingest + build graph)", category: 'web' },

@@ -32,6 +32,49 @@ export interface StorageInfo {
   isNearLimit: boolean;
 }
 
+/**
+ * Run a write transaction and resolve only when IndexedDB has committed it.
+ *
+ * Resolving from `request.onsuccess` is wrong: the request can succeed while
+ * the transaction later aborts (quota, DB close, etc.), so the caller would
+ * believe the write was durable when it was rolled back.
+ */
+function runWriteTransaction(
+  db: IDBDatabase,
+  storeName: string,
+  operation: (store: IDBObjectStore) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+
+    const tx = db.transaction([storeName], 'readwrite');
+    tx.oncomplete = finish;
+    tx.onerror = () => fail(tx.error);
+    tx.onabort = () => fail(tx.error ?? new Error('IndexedDB write transaction aborted'));
+
+    try {
+      operation(tx.objectStore(storeName));
+    } catch (error) {
+      fail(error);
+      try {
+        tx.abort();
+      } catch {
+        // The transaction may already be aborting; the abort handler settles it.
+      }
+    }
+  });
+}
+
 export class IndexedDBVault {
   private db: IDBDatabase | null = null;
   private dbName: string;
@@ -98,31 +141,20 @@ export class IndexedDBVault {
   async saveFile(path: string, content: ArrayBuffer, mimeType = 'application/octet-stream'): Promise<void> {
     const db = await this.ensureInit();
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction([this.storeName], 'readwrite');
-      const store = tx.objectStore(this.storeName);
+    const file: VaultFile = {
+      path,
+      content,
+      mimeType,
+      size: content.byteLength,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
 
-      const file: VaultFile = {
-        path,
-        content,
-        mimeType,
-        size: content.byteLength,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-
-      const request = store.put(file);
-
-      request.onsuccess = () => {
-        console.log(`[IndexedDBVault] File saved: ${path} (${content.byteLength} bytes)`);
-        resolve();
-      };
-
-      request.onerror = () => {
-        console.error(`[IndexedDBVault] Failed to save file: ${path}`, request.error);
-        reject(request.error);
-      };
+    await runWriteTransaction(db, this.storeName, (store) => {
+      store.put(file);
     });
+
+    console.log(`[IndexedDBVault] File saved: ${path} (${content.byteLength} bytes)`);
   }
 
   /**
@@ -158,21 +190,11 @@ export class IndexedDBVault {
   async deleteFile(path: string): Promise<void> {
     const db = await this.ensureInit();
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction([this.storeName], 'readwrite');
-      const store = tx.objectStore(this.storeName);
-      const request = store.delete(path);
-
-      request.onsuccess = () => {
-        console.log(`[IndexedDBVault] File deleted: ${path}`);
-        resolve();
-      };
-
-      request.onerror = () => {
-        console.error(`[IndexedDBVault] Failed to delete file: ${path}`, request.error);
-        reject(request.error);
-      };
+    await runWriteTransaction(db, this.storeName, (store) => {
+      store.delete(path);
     });
+
+    console.log(`[IndexedDBVault] File deleted: ${path}`);
   }
 
   /**
@@ -259,13 +281,8 @@ export class IndexedDBVault {
   async setMetadata(key: string, value: string | number | boolean): Promise<void> {
     const db = await this.ensureInit();
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction([this.metadataStoreName], 'readwrite');
-      const store = tx.objectStore(this.metadataStoreName);
-      const request = store.put({ key, value });
-
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
+    await runWriteTransaction(db, this.metadataStoreName, (store) => {
+      store.put({ key, value });
     });
   }
 
@@ -295,18 +312,11 @@ export class IndexedDBVault {
   async clearAll(): Promise<void> {
     const db = await this.ensureInit();
 
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction([this.storeName], 'readwrite');
-      const store = tx.objectStore(this.storeName);
-      const request = store.clear();
-
-      request.onsuccess = () => {
-        console.log('[IndexedDBVault] All files cleared');
-        resolve();
-      };
-
-      request.onerror = () => reject(request.error);
+    await runWriteTransaction(db, this.storeName, (store) => {
+      store.clear();
     });
+
+    console.log('[IndexedDBVault] All files cleared');
   }
 
   /**

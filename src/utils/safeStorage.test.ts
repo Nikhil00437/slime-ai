@@ -27,6 +27,14 @@ describe('safeStorage', () => {
       expect(safeGetItem('raw')).toBe('plain text');
     });
 
+    it('round-trips JSON-looking strings as strings', () => {
+      safeSetItem('json-string', '{"a":1}');
+      expect(safeGetItem('json-string')).toBe('{"a":1}');
+
+      safeSetItem('array-string', '[1,2,3]');
+      expect(safeGetItem('array-string')).toBe('[1,2,3]');
+    });
+
     it('parses JSON-looking values automatically', () => {
       localStorage.setItem('json', '{"a":1}');
       expect(safeGetItem('json')).toEqual({ a: 1 });

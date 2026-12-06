@@ -25,6 +25,7 @@ function mockJsonResponse(body: unknown, ok = true): Response {
 afterEach(() => {
   globalThis.fetch = originalFetch;
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe('providers — detectOllamaModels', () => {
@@ -155,5 +156,72 @@ describe('providers — streamChatCompletion reasoning wrapping', () => {
     expect(accumulated).toBe(
       '<think>Thinking about user request... Still analyzing.</think>Hello! How can I help?'
     );
+  });
+
+  it('aborts the stream when the inactivity watchdog fires', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    globalThis.fetch = vi.fn(() => new Promise<Response>(() => {})) as unknown as typeof fetch;
+
+    const { streamChatCompletion } = await import('./providers');
+    const callbacks = { onChunk: vi.fn(), onComplete: vi.fn(), onError: vi.fn() };
+
+    const pending = streamChatCompletion(
+      'openai',
+      'http://localhost:1234',
+      'test-model',
+      [{ id: '1', role: 'user', content: 'hello', model: 'test-model', provider: 'openai', timestamp: Date.now() }],
+      '',
+      0.7,
+      1000,
+      'key',
+      callbacks,
+      undefined,
+      undefined,
+      controller.signal,
+      controller,
+    );
+
+    await vi.advanceTimersByTimeAsync(10000);
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(callbacks.onError).toHaveBeenCalledWith(expect.stringContaining('inactivity'));
+    void pending;
+  });
+
+  it('forwards the abort signal to the streaming request', async () => {
+    const controller = new AbortController();
+    const sseLines =
+      'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n';
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(sseLines));
+        c.close();
+      },
+    });
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({ ok: true, body: stream }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const { streamChatCompletion } = await import('./providers');
+    const callbacks = { onChunk: vi.fn(), onComplete: vi.fn(), onError: vi.fn() };
+
+    await streamChatCompletion(
+      'openrouter',
+      'http://localhost:1234',
+      'test-model',
+      [{ id: '1', role: 'user', content: 'hello', model: 'test-model', provider: 'openrouter', timestamp: Date.now() }],
+      '',
+      0.7,
+      1000,
+      'key',
+      callbacks,
+      undefined,
+      undefined,
+      controller.signal,
+    );
+
+    const init = fetchMock.mock.calls[0]?.[1];
+    expect(init?.signal).toBe(controller.signal);
+    expect(callbacks.onError).not.toHaveBeenCalled();
   });
 });

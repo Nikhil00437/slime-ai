@@ -1,18 +1,32 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { createServer } from 'node:net';
 import { MockLlmManager } from './harness/mockServerManager';
+
+async function getFreePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = createServer();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
 
 describe('Mock LLM Server (Node & Python)', () => {
   let nodeManager: MockLlmManager;
   let pythonManager: MockLlmManager | null = null;
 
   beforeAll(async () => {
-    // Start Node.js Mock LLM Server on port 11434
-    nodeManager = new MockLlmManager({ port: 11434, type: 'node' });
+    // Ephemeral ports: the suite must not depend on (or collide with) a
+    // locally running Ollama on 11434 or anything else on 11435.
+    nodeManager = new MockLlmManager({ port: 0, type: 'node' });
     await nodeManager.start();
 
-    // Try starting Python Mock LLM Server on port 11435
     try {
-      pythonManager = new MockLlmManager({ port: 11435, type: 'python' });
+      const pythonPort = await getFreePort();
+      pythonManager = new MockLlmManager({ port: pythonPort, type: 'python' });
       await pythonManager.start();
     } catch (e) {
       console.warn('Python mock LLM server could not start (Python may not be configured in PATH):', e);

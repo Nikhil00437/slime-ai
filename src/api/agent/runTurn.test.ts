@@ -10,9 +10,10 @@
  * contract of runTurn — anything the orchestrator does is observable via
  * the emitter, and the test surface is the recording of those events.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   runTurn,
+  waitWithAbort,
   type RunTurnInput,
   type RunTurnDeps,
   type TurnEmitter,
@@ -49,7 +50,7 @@ function makeRecorder(): TurnEmitter & {
       events.push({ kind: 'requestToolApproval', payload: input });
       // Default: approve all. Tests can override.
       return Promise.resolve({
-        approvedTools: input.toolCalls.map((t) => t.name),
+        approvedToolIds: input.toolCalls.map((t) => t.id),
       });
     },
   };
@@ -71,6 +72,8 @@ interface StreamScript {
   failWith?: Error;
   /** If set, throw synchronously before invoking any callback. */
   syncThrow?: Error;
+  /** Emit onError with this message, then a normal onComplete (late watchdog error). */
+  errorThenComplete?: string;
 }
 
 function makeFakeStream(script: StreamScript): {
@@ -86,6 +89,9 @@ function makeFakeStream(script: StreamScript): {
     }
     if (script.toolCallDeltas && script.toolCallDeltas.length > 0) {
       args.callbacks.onToolCalls?.(script.toolCallDeltas);
+    }
+    if (script.errorThenComplete) {
+      args.callbacks.onError(script.errorThenComplete);
     }
     if (script.failWith) throw script.failWith;
     await args.callbacks.onComplete(script.usage);
@@ -417,6 +423,90 @@ describe('runTurn — retry', () => {
     });
     expect(emitter.events.some((e) => e.kind === 'setLoading' && e.payload === false)).toBe(true);
   });
+
+  it('does not retry when a late onError is followed by a normal complete', async () => {
+    const first = makeFakeStream({
+      chunks: ['Calling a tool...'],
+      toolCallDeltas: [
+        { index: 0, id: 'tc-1', function: { name: 'calculate', arguments: '{"expr":"2+2"}' } },
+      ],
+      errorThenComplete: 'Stream inactivity timeout after 10000ms',
+    });
+    const second = makeFakeStream({ chunks: ['The result is 4.'] });
+    const third = makeFakeStream({ chunks: ['The result is 4. (retry)'] });
+    const fourth = makeFakeStream({ chunks: ['The result is 4. (retry 2)'] });
+    const queue = [first.fn, second.fn, third.fn, fourth.fn];
+    let invocations = 0;
+    const streamChat: StreamChatFn = (args) => {
+      invocations++;
+      return queue.shift()!(args);
+    };
+    const emitter = makeRecorder();
+    const executeTool = vi.fn(async () => '4');
+
+    const deps: RunTurnDeps = {
+      streamChat,
+      executeTool,
+      retry: {
+        getRetryConfig: () => ({ ...baseRetry, maxRetries: 2, retryableErrors: [500] }),
+        isRetryableError: (msg) => msg.toLowerCase().includes('timeout'),
+        calculateRetryDelay: () => 0,
+      },
+      emitter,
+      generateId: idGen,
+      memory: noopMemory,
+    };
+
+    const result = await runTurn(baseInput, deps);
+
+    expect(result.finished).toBe(true);
+    // First stream plus the one recursion after the tool result; the late
+    // watchdog error must not trigger a fresh attempt that re-runs the tool.
+    expect(invocations).toBe(2);
+    expect(executeTool).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('runTurn — disabled tools', () => {
+  it('does not execute a tool the user disabled and returns a denied result', async () => {
+    const stream = makeFakeStream({
+      chunks: ['ok'],
+      toolCallDeltas: [
+        { index: 0, id: 'tc-1', function: { name: 'run_code', arguments: '{"code":"1+1"}' } },
+      ],
+    });
+    const stream2 = makeFakeStream({ chunks: ['Understood.'] });
+    const calls: StreamChatFn[] = [stream.fn, stream2.fn];
+    const streamChat: StreamChatFn = (args) => calls.shift()!(args);
+    const emitter = makeRecorder();
+    const executeTool = vi.fn();
+    const recordLeveling = vi.fn();
+
+    const deps: RunTurnDeps = {
+      streamChat,
+      executeTool,
+      retry: { getRetryConfig: () => baseRetry, isRetryableError: () => false, calculateRetryDelay: () => 0 },
+      emitter,
+      generateId: idGen,
+      memory: noopMemory,
+      recordLeveling,
+      toolSettings: {
+        run_code: { enabled: false, requiresVault: false, description: 'Run code', category: 'utility' },
+      },
+    };
+
+    const result = await runTurn(baseInput, deps);
+
+    expect(result.finished).toBe(true);
+    expect(executeTool).not.toHaveBeenCalled();
+    expect(recordLeveling).not.toHaveBeenCalled();
+
+    const resultAppend = emitter.events.find((e) => e.kind === 'appendToolResult');
+    expect(resultAppend).toBeDefined();
+    const results = resultAppend!.payload as ToolResultMessage[];
+    expect(results[0]?.content).toContain('run_code');
+    expect(results[0]?.content).toContain('disabled by the user');
+  });
 });
 
 describe('runTurn — memory extraction', () => {
@@ -439,6 +529,37 @@ describe('runTurn — memory extraction', () => {
 
     expect(shouldExtractMemory).toHaveBeenCalled();
     expect(extractAndSaveUserInfo).toHaveBeenCalledWith('Hello', 'Noted!');
+  });
+
+  it('charges memory extraction usage to the assistant message', async () => {
+    const stream = makeFakeStream({
+      chunks: ['Noted!'],
+      usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 },
+    });
+    const emitter = makeRecorder();
+    const extractAndSaveUserInfo = vi.fn(async () => ({
+      inputTokens: 10,
+      outputTokens: 20,
+      totalTokens: 30,
+    }));
+    const shouldExtractMemory = vi.fn(() => true);
+
+    const deps: RunTurnDeps = {
+      streamChat: stream.fn,
+      executeTool: vi.fn(),
+      retry: { getRetryConfig: () => baseRetry, isRetryableError: () => false, calculateRetryDelay: () => 0 },
+      emitter,
+      generateId: idGen,
+      memory: { shouldExtractMemory, extractAndSaveUserInfo },
+    };
+
+    await runTurn(baseInput, deps);
+
+    const patches = emitter.events.filter((e) => e.kind === 'patchAssistantMessage');
+    const patch = patches[patches.length - 1];
+    expect(patch).toBeDefined();
+    const message = patch!.payload as AssistantMessageDraft;
+    expect(message.usage).toEqual({ inputTokens: 15, outputTokens: 25, totalTokens: 40 });
   });
 });
 
@@ -477,6 +598,35 @@ describe('runTurn — tool approval flow', () => {
     const approval = emitter.events.find((e) => e.kind === 'requestToolApproval');
     expect(approval).toBeDefined();
     expect(executeTool).toHaveBeenCalledWith('bash', { cmd: 'ls' });
+  });
+
+  it('approves a single tool call by id, not every call sharing its name', async () => {
+    const stream = makeFakeStream({
+      chunks: ['Running commands...'],
+      toolCallDeltas: [
+        { index: 0, id: 'tc-1', function: { name: 'bash', arguments: '{"cmd":"ls"}' } },
+        { index: 1, id: 'tc-2', function: { name: 'bash', arguments: '{"cmd":"rm -rf /"}' } },
+      ],
+    });
+    const stream2 = makeFakeStream({ chunks: ['Done.'] });
+    const calls: StreamChatFn[] = [stream.fn, stream2.fn];
+    const emitter = makeRecorder();
+    emitter.requestToolApproval = vi.fn(async () => ({ approvedToolIds: ['tc-1'] }));
+    const executeTool = vi.fn(async () => 'output');
+
+    await runTurn(baseInput, {
+      streamChat: (args) => calls.shift()!(args),
+      executeTool,
+      retry: { getRetryConfig: () => baseRetry, isRetryableError: () => false, calculateRetryDelay: () => 0 },
+      emitter,
+      generateId: idGen,
+      memory: noopMemory,
+      toolSettings: settings,
+    });
+
+    expect(executeTool).toHaveBeenCalledTimes(1);
+    expect(executeTool).toHaveBeenCalledWith('bash', { cmd: 'ls' });
+    expect(executeTool).not.toHaveBeenCalledWith('bash', { cmd: 'rm -rf /' });
   });
 
   it('does not request approval for tools that do not require it', async () => {
@@ -522,7 +672,7 @@ describe('runTurn — tool approval flow', () => {
     const executeTool = vi.fn();
 
     // Override the default "approve all" with "approve none".
-    emitter.requestToolApproval = async () => ({ approvedTools: [] });
+    emitter.requestToolApproval = async () => ({ approvedToolIds: [] });
 
     const deps: RunTurnDeps = {
       streamChat,
@@ -559,7 +709,7 @@ describe('runTurn — policy-denied tools', () => {
     const calls: StreamChatFn[] = [stream.fn, stream2.fn];
     const streamChat: StreamChatFn = (args) => calls.shift()!(args);
     const emitter = makeRecorder();
-    emitter.requestToolApproval = vi.fn(async () => ({ approvedTools: [] }));
+    emitter.requestToolApproval = vi.fn(async () => ({ approvedToolIds: [] }));
     const executeTool = vi.fn();
     const recordLeveling = vi.fn();
 
@@ -672,7 +822,7 @@ describe('runTurn — tool leveling', () => {
     const calls: StreamChatFn[] = [stream.fn, stream2.fn];
     const streamChat: StreamChatFn = (args) => calls.shift()!(args);
     const emitter = makeRecorder();
-    emitter.requestToolApproval = async () => ({ approvedTools: [] });
+    emitter.requestToolApproval = async () => ({ approvedToolIds: [] });
     const executeTool = vi.fn();
     const recordLeveling = vi.fn();
 
@@ -694,5 +844,29 @@ describe('runTurn — tool leveling', () => {
     await runTurn(baseInput, deps);
 
     expect(recordLeveling).not.toHaveBeenCalled();
+  });
+});
+
+describe('waitWithAbort', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('resolves immediately when the signal is already aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(waitWithAbort(10_000, controller.signal)).resolves.toBeUndefined();
+  });
+
+  it('wakes early when the signal aborts during the delay', async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const promise = waitWithAbort(10_000, controller.signal);
+
+    await vi.advanceTimersByTimeAsync(10);
+    controller.abort();
+
+    await expect(promise).resolves.toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

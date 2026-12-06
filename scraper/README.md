@@ -65,6 +65,18 @@ To use:
 2. The frontend will show "Crawl4AI ✓" when connected
 3. Use the toggle to switch scraping methods
 
+### API token enforcement
+
+Set `SCRAPER_API_TOKEN` to require the `X-API-Token` header on `/scrape` and `/search` (health/docs stay open). Set the `SCRAPER_REQUIRE_AUTH` option (to `1`) as well to fail fast at startup if the token is missing.
+
+### Remote deployment
+
+The server binds to 127.0.0.1:11235 by default. To expose it:
+1. Set `SCRAPER_API_TOKEN` to a long random value and `SCRAPER_REQUIRE_AUTH=1`.
+2. Bind `HOST=0.0.0.0` and terminate TLS at a reverse proxy (Caddy/nginx); forward the `X-API-Token` header and set `ALLOWED_ORIGINS` to the app origin.
+3. Point the client at the public URL (the WebScraper Crawl4AI API URL or the docker-compose `SCRAPER_API_URL`).
+4. `/health` and `/docs` remain unauthenticated by design; everything else requires the token.
+
 ## Troubleshooting
 
 If you encounter issues:
@@ -89,3 +101,17 @@ python crawl4ai_scraper.py --visible "your query"
 - `crawl4ai_scraper.py` - Standalone CLI scraper
 - `api_server.py` - FastAPI server for REST API
 - `requirements.txt` - Python dependencies
+
+## CI and real crawl
+
+`scraper/test_real_crawl.py` runs a real crawl4ai request (not the auth stub) and is
+the smoke that validates `crawl4ai_scraper.py` end to end. It needs crawl4ai and
+Playwright Chromium:
+```bash
+pip install -r requirements.txt
+playwright install chromium
+pytest -q test_real_crawl.py
+```
+CI installs the same dependencies and runs the real-crawl test in the
+`test-scraper` job. `docker-build` builds `scraper/Dockerfile` and then runs the
+image and hits `/scrape` with the API token, validating the deployment artifact.

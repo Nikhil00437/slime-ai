@@ -10,18 +10,18 @@ import { TOOL_SETTINGS, type ToolDefinition, type ToolExecutionSettings, DEFAULT
 import { runSandboxedCode, createBrowserSandboxDeps } from '../sandbox/sandbox';
 import { googleSearch, googleFetch } from '../google-search';
 import { automateProxy } from '../browserProxy';
-import { isPlaywrightCLIAvailable, executeBrowserAction, runAdapterCommand } from '../opencli';
 import { searchAndSummarize, isSearchSuccess, webSearch } from '../searchTool';
 import { restoreVaultHandle } from '../vault';
+import { isPublicHttpUrl } from '../web/ssrfGuard';
 
 export interface ToolDispatcherSeams {
-  restoreVaultHandle?: () => Promise<FileSystemDirectoryHandle | null>;
-  traverseVaultPath?: (handle: FileSystemDirectoryHandle, path: string) => Promise<FileSystemDirectoryHandle | FileSystemFileHandle | null>;
-  listFilesRecursive?: (dirHandle: FileSystemDirectoryHandle, currentPath?: string) => Promise<string[]>;
-  searchWeb?: (query: string, options?: { numResults?: number; fetchFullContent?: boolean }) => Promise<any>;
-  fetchUrl?: (url: string, maxLength?: number) => Promise<any>;
+  restoreVaultHandle?: (signal?: AbortSignal) => Promise<FileSystemDirectoryHandle | null>;
+  traverseVaultPath?: (handle: FileSystemDirectoryHandle, path: string, signal?: AbortSignal) => Promise<FileSystemDirectoryHandle | FileSystemFileHandle | null>;
+  listFilesRecursive?: (dirHandle: FileSystemDirectoryHandle, currentPath?: string, signal?: AbortSignal) => Promise<string[]>;
+  searchWeb?: (query: string, options?: { numResults?: number; fetchFullContent?: boolean }, signal?: AbortSignal) => Promise<any>;
+  fetchUrl?: (url: string, maxLength?: number, signal?: AbortSignal) => Promise<any>;
   safeMathEval?: (expr: string) => number | string;
-  codeSearchExa?: (query: string, tokens?: number) => Promise<any>;
+  codeSearchExa?: (query: string, tokens?: number, signal?: AbortSignal) => Promise<any>;
 }
 
 export const TOOL_DEFINITIONS: Record<string, ToolDefinition> = {
@@ -247,42 +247,6 @@ export const TOOL_DEFINITIONS: Record<string, ToolDefinition> = {
       },
     },
   },
-  pw_browser: {
-    type: 'function',
-    function: {
-      name: 'pw_browser',
-      description: 'Playwright CLI browser automation. Navigate, click, type, extract, wait, screenshot, scroll on any webpage.',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: { type: 'string', description: 'Action: open, click, type, get, find, extract, wait, screenshot, scroll, close' },
-          target: { type: 'string', description: 'URL (for "open" action)' },
-          selector: { type: 'string', description: 'CSS selector or text to find' },
-          value: { type: 'string', description: 'Text to type or direction (up/down/top/bottom for scroll)' },
-          action_json: { type: 'string', description: 'JSON object with full action details' },
-          timeout: { type: 'string', description: 'Timeout in ms (default 30000)' },
-        },
-        required: ['action'],
-      },
-    },
-  },
-  pw_run: {
-    type: 'function',
-    function: {
-      name: 'pw_run',
-      description: 'Run a Playwright CLI command for browser automation.',
-      parameters: {
-        type: 'object',
-        properties: {
-          site: { type: 'string', description: 'Site or context' },
-          command: { type: 'string', description: 'Command to run' },
-          limit: { type: 'string', description: 'Number of results (default 10)' },
-          format: { type: 'string', description: 'Output format: json, table, csv (default json)' },
-        },
-        required: ['command'],
-      },
-    },
-  },
 };
 
 export const AVAILABLE_TOOLS = Object.values(TOOL_DEFINITIONS);
@@ -399,12 +363,13 @@ const CORS_PROXIES = [
   (url: string) => `https://corsproxy.org/?${encodeURIComponent(url)}`,
 ];
 
-async function searchWeb(
+export async function searchWeb(
   query: string,
-  options: { numResults?: number; fetchFullContent?: boolean } = {}
+  options: { numResults?: number; fetchFullContent?: boolean } = {},
+  signal?: AbortSignal,
 ) {
   const { numResults = 5, fetchFullContent = false } = options;
-  const outcome = await webSearch(query, { fetchFullContent });
+  const outcome = await webSearch(query, { fetchFullContent, signal });
 
   if (!isSearchSuccess(outcome)) {
     return {
@@ -434,7 +399,25 @@ async function searchWeb(
   return { results, query: outcome.query, provider: outcome.provider };
 }
 
-async function fetchUrl(url: string, maxLength = 5000): Promise<any> {
+function combineAbortSignals(...signals: Array<AbortSignal | undefined>): AbortSignal {
+  const active = signals.filter((signal): signal is AbortSignal => Boolean(signal));
+  if (active.length === 0) {
+    return new AbortController().signal;
+  }
+  if (active.length === 1) return active[0];
+
+  const controller = new AbortController();
+  for (const signal of active) {
+    if (signal.aborted) {
+      controller.abort();
+      break;
+    }
+    signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
+export async function fetchUrl(url: string, maxLength = 5000, signal?: AbortSignal): Promise<any> {
   const TOOL_TIMEOUT = 15000;
 
   try {
@@ -446,13 +429,14 @@ async function fetchUrl(url: string, maxLength = 5000): Promise<any> {
     return { error: 'Invalid URL format' };
   }
 
-  const tryFetch = async (fetchUrl: string): Promise<any> => {
+  const tryFetch = async (target: string, outerSignal?: AbortSignal): Promise<any> => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TOOL_TIMEOUT);
+    const fetchSignal = combineAbortSignals(controller.signal, outerSignal);
 
     try {
-      const res = await fetch(fetchUrl, {
-        signal: controller.signal,
+      const res = await fetch(target, {
+        signal: fetchSignal,
         headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SlimeAI/1.0)' },
       });
 
@@ -474,6 +458,9 @@ async function fetchUrl(url: string, maxLength = 5000): Promise<any> {
       };
     } catch (e: any) {
       clearTimeout(timeoutId);
+      // The executor-level signal was cancelled: propagate the abort so the
+      // caller can distinguish cancellation from the internal 15s timeout.
+      if (outerSignal?.aborted) throw e;
       if (e.name === 'AbortError' || e.message?.includes('aborted')) {
         return { error: 'TIMEOUT_15s', errorCode: 'fetch_timeout', url };
       }
@@ -481,14 +468,14 @@ async function fetchUrl(url: string, maxLength = 5000): Promise<any> {
     }
   };
 
-  const directResult = await tryFetch(url);
+  const directResult = await tryFetch(url, signal);
   if (!directResult.error) {
     return directResult;
   }
 
   for (const proxyFn of CORS_PROXIES) {
     const proxyUrl = proxyFn(url);
-    const result = await tryFetch(proxyUrl);
+    const result = await tryFetch(proxyUrl, signal);
     if (!result.error) {
       return { ...result, viaProxy: true };
     }
@@ -497,7 +484,7 @@ async function fetchUrl(url: string, maxLength = 5000): Promise<any> {
   return { error: 'fetch_failed', errorCode: 'all_proxies_failed', url };
 }
 
-async function codeSearchExa(query: string, tokens = 5000): Promise<any> {
+export async function codeSearchExa(query: string, tokens = 5000, signal?: AbortSignal): Promise<any> {
   const TOOL_TIMEOUT = 15000;
   let apiKey = '';
   try {
@@ -512,6 +499,7 @@ async function codeSearchExa(query: string, tokens = 5000): Promise<any> {
 
   try {
     const controller = new AbortController();
+    const fetchSignal = combineAbortSignals(controller.signal, signal);
     const timeoutId = setTimeout(() => controller.abort(), TOOL_TIMEOUT);
 
     const res = await fetch('https://api.exa.ai/search', {
@@ -526,7 +514,7 @@ async function codeSearchExa(query: string, tokens = 5000): Promise<any> {
         type: 'code',
         text_max_lines: 100,
       }),
-      signal: controller.signal,
+      signal: fetchSignal,
     });
 
     clearTimeout(timeoutId);
@@ -542,6 +530,7 @@ async function codeSearchExa(query: string, tokens = 5000): Promise<any> {
       provider: 'exa',
     };
   } catch (e: any) {
+    if (signal?.aborted) throw e;
     if (e.name === 'AbortError' || e.message?.includes('aborted')) {
       return { error: 'TIMEOUT_15s', errorCode: 'timeout', results: [] };
     }
@@ -630,13 +619,15 @@ async function handleCogneeTool(name: string, args: Record<string, unknown>): Pr
 // ── Global Abort Controller for active tool ────────────────────────
 
 let activeToolAbortController: AbortController | null = null;
+const activeToolControllers = new Set<AbortController>();
 
 // ── Main Tool Execution Handler ────────────────────────────────────
 
 export async function handleToolExecution(
   name: string,
   args: Record<string, any>,
-  seams?: ToolDispatcherSeams
+  seams?: ToolDispatcherSeams,
+  signal?: AbortSignal
 ): Promise<any> {
   // 1. web_search
   if (name === 'web_search') {
@@ -649,14 +640,14 @@ export async function handleToolExecution(
 
     if (seams?.searchWeb) {
       try {
-        return await seams.searchWeb(query, { numResults });
+        return await seams.searchWeb(query, { numResults }, signal);
       } catch (e: any) {
         return `Search unavailable (${e.message ?? String(e)}). Answering from internal knowledge.`;
       }
     }
 
     try {
-      const results = await googleSearch(query, numResults);
+      const results = await googleSearch(query, numResults, signal);
       if (results && results.length > 0) {
         return results;
       }
@@ -665,7 +656,7 @@ export async function handleToolExecution(
     }
 
     try {
-      const result = await searchWeb(query, { numResults });
+      const result = await searchWeb(query, { numResults }, signal);
       if ('error' in result) {
         return `Search unavailable. Error: ${result.message ?? result.error}. Answering from internal knowledge.`;
       }
@@ -680,12 +671,19 @@ export async function handleToolExecution(
     const url = args.url;
     const maxLength = parseInt(args.max_length) || 10000;
 
+    // The model (or a prompt injection) controls this URL. Refuse private,
+    // loopback, link-local and metadata targets before any direct fetch or
+    // CORS/browser proxy can fetch them server-side.
+    if (!isPublicHttpUrl(url)) {
+      return { error: 'URL blocked: only public http(s) addresses are allowed.' };
+    }
+
     if (seams?.fetchUrl) {
-      return await seams.fetchUrl(url, maxLength);
+      return await seams.fetchUrl(url, maxLength, signal);
     }
 
     try {
-      const result = await googleFetch(url, maxLength);
+      const result = await googleFetch(url, maxLength, signal);
       if (result.content && result.content.length > 100) {
         return {
           content: result.content,
@@ -714,10 +712,10 @@ export async function handleToolExecution(
     }
 
     if (seams?.fetchUrl) {
-      return seams.fetchUrl(args.url, maxLength);
+      return seams.fetchUrl(args.url, maxLength, signal);
     }
 
-    return fetchUrl(args.url, maxLength);
+    return fetchUrl(args.url, maxLength, signal);
   }
 
   // 3. Sandboxed Code Execution (run_code)
@@ -729,41 +727,10 @@ export async function handleToolExecution(
     return runSandboxedCode(args.code, { timeoutMs }, createBrowserSandboxDeps());
   }
 
-  // 4. Playwright CLI
-  if (name === 'pw_browser') {
-    const isAvailable = await isPlaywrightCLIAvailable();
-    if (!isAvailable) {
-      return { error: 'PLAYWRIGHT_NOT_AVAILABLE', hint: 'Install: npm install -g @playwright/cli' };
-    }
-
-    let action: any;
-    if (args.action_json) {
-      action = typeof args.action_json === 'string' ? JSON.parse(args.action_json) : args.action_json;
-    } else {
-      action = {
-        action: args.action,
-        target: args.target,
-        selector: args.selector,
-        value: args.value,
-        timeout: args.timeout ? parseInt(args.timeout) : undefined,
-      };
-    }
-    return executeBrowserAction(action);
-  }
-
-  if (name === 'pw_run') {
-    const isAvailable = await isPlaywrightCLIAvailable();
-    if (!isAvailable) {
-      return { error: 'PLAYWRIGHT_NOT_AVAILABLE', hint: 'Install: npm install -g @playwright/cli' };
-    }
-
-    const additionalArgs: Record<string, string> = {};
-    for (const [key, value] of Object.entries(args)) {
-      if (!['site', 'command', 'action', 'target', 'selector', 'value', 'timeout'].includes(key) && typeof value === 'string') {
-        additionalArgs[key] = value;
-      }
-    }
-    return runAdapterCommand(args.site, args.command, additionalArgs);
+  // Playwright CLI tools were stubs that reported success without executing.
+  // They are no longer advertised; keep an explicit error for stale calls.
+  if (name === 'pw_browser' || name === 'pw_run') {
+    return { error: `${name} is not implemented in this build` };
   }
 
   // 5. calculate & codesearch & bash
@@ -776,9 +743,9 @@ export async function handleToolExecution(
 
   if (name === 'codesearch') {
     if (seams?.codeSearchExa) {
-      return seams.codeSearchExa(args.query, parseInt(args.tokens) || 5000);
+      return seams.codeSearchExa(args.query, parseInt(args.tokens) || 5000, signal);
     }
-    return codeSearchExa(args.query, parseInt(args.tokens) || 5000);
+    return codeSearchExa(args.query, parseInt(args.tokens) || 5000, signal);
   }
 
   if (name === 'bash') {
@@ -791,7 +758,7 @@ export async function handleToolExecution(
   }
 
   // 7. Vault File System Operations
-  const handle = seams?.restoreVaultHandle ? await seams.restoreVaultHandle() : await restoreVaultHandle();
+  const handle = seams?.restoreVaultHandle ? await seams.restoreVaultHandle(signal) : await restoreVaultHandle();
   if (!handle) return { error: 'Vault not connected' };
 
   try {
@@ -850,6 +817,31 @@ export async function handleToolExecution(
 
 // ── Tool Execution with Retries & Timeout ──────────────────────────
 
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout>;
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function executeToolWithSettings(
   name: string,
   args: Record<string, any>,
@@ -866,34 +858,52 @@ export async function executeToolWithSettings(
   const startTime = Date.now();
   let lastError: any = null;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      activeToolAbortController = new AbortController();
+  const executionController = new AbortController();
+  activeToolAbortController = executionController;
+  activeToolControllers.add(executionController);
+
+  try {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const timeoutId = setTimeout(() => {
-        activeToolAbortController?.abort();
+        executionController.abort();
       }, timeout);
 
-      const result = await handleToolExecution(name, args, seams);
-      clearTimeout(timeoutId);
+      try {
+        const result = await handleToolExecution(name, args, seams, executionController.signal);
+        clearTimeout(timeoutId);
+
+        if (streamResults && onStream && typeof result === 'string') {
+          onStream(JSON.stringify(result));
+        }
+
+        if (onComplete) {
+          onComplete(true, Date.now() - startTime);
+        }
+        return result;
+      } catch (e: any) {
+        clearTimeout(timeoutId);
+        lastError = e;
+        if (e.name === 'AbortError') {
+          if (onComplete) onComplete(false, Date.now() - startTime);
+          return { error: 'Tool execution cancelled or timed out' };
+        }
+        if (attempt < maxRetries) {
+          try {
+            await sleepWithAbort(retryBackoff * Math.pow(2, attempt), executionController.signal);
+          } catch (sleepError: any) {
+            if (sleepError.name === 'AbortError') {
+              if (onComplete) onComplete(false, Date.now() - startTime);
+              return { error: 'Tool execution cancelled or timed out' };
+            }
+            throw sleepError;
+          }
+        }
+      }
+    }
+  } finally {
+    activeToolControllers.delete(executionController);
+    if (activeToolAbortController === executionController) {
       activeToolAbortController = null;
-
-      if (streamResults && onStream && typeof result === 'string') {
-        onStream(JSON.stringify(result));
-      }
-
-      if (onComplete) {
-        onComplete(true, Date.now() - startTime);
-      }
-      return result;
-    } catch (e: any) {
-      lastError = e;
-      if (e.name === 'AbortError') {
-        if (onComplete) onComplete(false, Date.now() - startTime);
-        return { error: 'Tool execution cancelled or timed out' };
-      }
-      if (attempt < maxRetries) {
-        await new Promise((resolve) => setTimeout(resolve, retryBackoff * Math.pow(2, attempt)));
-      }
     }
   }
 
@@ -904,10 +914,11 @@ export async function executeToolWithSettings(
 // ── Cancel Tool Execution ──────────────────────────────────────────
 
 export function cancelToolExecution(): void {
-  if (activeToolAbortController) {
-    activeToolAbortController.abort();
-    activeToolAbortController = null;
-  }
+  // Parallel tool calls each get their own controller; abort every active
+  // attempt so a turn-level cancel stops all of them, not just the latest.
+  for (const controller of activeToolControllers) controller.abort();
+  activeToolControllers.clear();
+  activeToolAbortController = null;
 }
 
 // ── Parallel Execution with Batching ───────────────────────────────

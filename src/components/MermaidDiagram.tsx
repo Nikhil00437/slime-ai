@@ -25,10 +25,15 @@ mermaid.initialize({
   },
   flowchart: {
     useMaxWidth: true,
-    htmlLabels: true,
+    // Render labels as SVG text instead of foreignObject/HTML. This removes
+    // an HTML injection surface from diagram labels even before sanitizing.
+    htmlLabels: false,
     curve: 'basis',
   },
-  securityLevel: 'loose',
+  // 'strict' keeps Mermaid's DOMPurify sanitization enabled. 'loose' skips
+  // it entirely, which lets a malicious diagram inject markup/script into
+  // this app's origin (the SVG is rendered with dangerouslySetInnerHTML).
+  securityLevel: 'strict',
 });
 
 interface MermaidDiagramProps {

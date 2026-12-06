@@ -15,21 +15,22 @@ import { useSettings } from './SettingsContext';
 import { useTools } from './ToolContext';
 import { useVault } from './VaultContext';
 import { useRag } from './RagContext';
+import { useMemoryProcessor } from '../hooks/useMemoryProcessor';
 
 // API dependencies
 import { runTurn, TurnEmitter, NativeTool } from '../api/agent/runTurn';
 import { selectToolSet, buildToolHint } from '../api/agent/toolSelector';
-import { applyToolRules } from '../api/agent/toolFlow';
+import { applyToolRules, withEnabledTools } from '../api/agent/toolFlow';
 import { routeModel } from '../api/agent/routeModel';
 import { buildCompareHistory, createPendingCompare, upsertCompareResponse } from '../api/conversation/compare';
 import { enqueueMessage, getPendingMessages, removeMessage, isNetworkError } from '../api/offlineQueue';
-import { streamChatCompletion, ToolDefinition } from '../api/providers';
+import { streamChatCompletion, ToolDefinition, type TokenUsage } from '../api/providers';
 import { checkRateLimit } from '../api/rateLimiter';
 import { validateInputLength, validateApiKey, checkSubmitAllowed, sanitizeInput } from '../api/validation';
 import { checkXss, checkPromptInjection, sanitizePromptVariable } from '../api/sanitization';
 import { getModelContextWindow, shouldCompactContext, compactConversationContext, compactOnModelSwitch } from '../api/contextCompactor';
 import { getRetryConfig, isRetryableError, calculateRetryDelay } from '../api/retry';
-import { searchMemory, extractMemoryKeywords } from '../api/memory';
+import { searchMemory, extractMemoryKeywords, loadMemorySettings } from '../api/memory';
 import { recordSlimeEvent, isScrapeLikeTool } from '../utils/slimeProgress';
 import { markCompanionError } from '../utils/companionMood';
 import { validateFiles } from '../api/fileUploadValidation';
@@ -74,7 +75,7 @@ export interface ChatContextType {
     toolCalls: Array<{ id: string; name: string; args: unknown }>;
     reason: string;
   } | null;
-  handleToolApprove: (approvedTools: string[]) => void;
+  handleToolApprove: (approvedToolIds: string[]) => void;
   handleToolDeny: () => void;
 
   // Turn Actions
@@ -107,6 +108,11 @@ const ChatContext = createContext<ChatContextType | null>(null);
 
 export function ChatProvider({ children }: { children: React.ReactNode }) {
   const { conversations, activeConversationId, setConversations, activeConversation } = useConversations();
+  const conversationsRef = useRef(conversations);
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+  useMemoryProcessor(() => conversationsRef.current, loadMemorySettings());
   const { providers, activeModel } = useProviders();
   const { settings, setError } = useSettings();
   const { toolSettings, toolRules, setIsExecutingTool, recordToolCall } = useTools();
@@ -121,8 +127,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   } | null>(null);
 
   const abortRef = useRef(false);
+  const turnAbortControllerRef = useRef<AbortController | null>(null);
   const lastTurnErrorRef = useRef<string | null>(null);
   const approvalResolverRef = useRef<((approved: string[]) => void) | null>(null);
+
+  // Abort any in-flight stream when the provider unmounts.
+  useEffect(() => () => turnAbortControllerRef.current?.abort(), []);
 
   // Auto-save active conversation to Vault on change
   useEffect(() => {
@@ -159,9 +169,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     }
   }, [activeModel?.id, activeModel?.provider, activeConversation?.id, settings.maxTokens, setConversations]);
 
-  const handleToolApprove = useCallback((approvedTools: string[]) => {
+  const handleToolApprove = useCallback((approvedToolIds: string[]) => {
     if (approvalResolverRef.current) {
-      approvalResolverRef.current(approvedTools);
+      approvalResolverRef.current(approvedToolIds);
       approvalResolverRef.current = null;
     }
     setPendingApproval(null);
@@ -177,6 +187,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
   const stopStreaming = useCallback(() => {
     abortRef.current = true;
+    turnAbortControllerRef.current?.abort();
+    turnAbortControllerRef.current = null;
     setIsLoading(false);
     setStatusText(null);
     if (approvalResolverRef.current) {
@@ -214,7 +226,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
   // Durable memory extraction helper
   const extractAndSaveUserInfo = useCallback(
-    async (query: string, response: string, turnModel: ModelInfo): Promise<void> => {
+    async (query: string, response: string, turnModel: ModelInfo): Promise<TokenUsage | void> => {
       try {
         const [extract, storeApi, audit] = await Promise.all([
           import('../api/memory/extract'),
@@ -223,10 +235,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         ]);
         const store = storeApi.createMemoryStore('indexeddb');
         const memProvider = providers.find((p) => p.id === turnModel.provider);
+        let extractionUsage: TokenUsage | undefined;
         const llm = memProvider?.apiKey
           ? async (prompt: string) => {
               const { nonStreamChatCompletion } = await import('../api/providers');
-              return nonStreamChatCompletion(
+              const result = await nonStreamChatCompletion(
                 memProvider.id,
                 memProvider.baseUrl,
                 turnModel.id,
@@ -236,6 +249,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 800,
                 memProvider.apiKey
               );
+              extractionUsage = result.usage;
+              return result.content;
             }
           : async () => '';
         const kv = {
@@ -261,16 +276,19 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           ],
           { store, llm, generateId, now: () => Date.now() }
         );
+        const extractionResult = extractionUsage;
         await audit.maybeAuditMemories({ store, llm, kv, generateId, now: () => Date.now() }).catch(() => {});
+        return extractionResult;
       } catch (err) {
         console.error('[Memory] Durable extraction failed:', err);
+        return undefined;
       }
     },
     [providers]
   );
 
   const sendMessage = useCallback(
-    async (content: string, attachments?: Attachment[], personalityId?: string, conversationIdOverride?: string) => {
+    async (content: string, attachments?: Attachment[], personalityId?: string, conversationIdOverride?: string, options?: { reuseUserMessage?: boolean }) => {
       const targetConvId = conversationIdOverride ?? activeConversationId;
       if (!activeModel || !targetConvId) return;
 
@@ -327,6 +345,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       }
 
       abortRef.current = false;
+      turnAbortControllerRef.current?.abort();
+      const turnController = new AbortController();
+      turnAbortControllerRef.current = turnController;
+      const existingUserMessage = options?.reuseUserMessage
+        ? [...(conversationsRef.current.find((c) => c.id === targetConvId)?.messages ?? [])]
+            .reverse()
+            .find((m) => m.role === 'user')
+        : undefined;
       const messageContent = sanitizeInput(content);
       const messageAttachments = attachments
         ? attachments.map((a) => ({
@@ -338,7 +364,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           }))
         : undefined;
 
-      const userMessage: ChatMessage = {
+      const userMessage: ChatMessage = existingUserMessage ?? {
         id: generateId(),
         role: 'user',
         content: messageContent,
@@ -369,7 +395,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           c.id === targetConvId
             ? {
                 ...c,
-                messages: [...c.messages, userMessage],
+                messages: existingUserMessage ? c.messages : [...c.messages, userMessage],
                 title:
                   c.messages.length === 0
                     ? content.slice(0, 50) + (content.length > 50 ? '...' : '')
@@ -386,9 +412,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const currentConv = conversations.find((c) => c.id === targetConvId);
+      const currentConv = conversationsRef.current.find((c) => c.id === targetConvId);
       const initialContextMessages = currentConv
-        ? [...currentConv.messages, userMessage]
+        ? (existingUserMessage
+            ? currentConv.messages
+            : [...currentConv.messages, userMessage])
         : [userMessage];
 
       if (attachments && attachments.length > 0) {
@@ -499,10 +527,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         }
 
         const loopAssistantMessageId = generateId();
-        const runTurnSignal = { aborted: false } as AbortSignal;
-        Object.defineProperty(runTurnSignal, 'aborted', {
-          get: () => abortRef.current,
-        });
+        const runTurnSignal = turnController.signal;
 
         const emitter: TurnEmitter = {
           appendAssistantMessage: (message) => {
@@ -591,10 +616,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           requestToolApproval: (input) =>
             new Promise((resolve) => {
               if (abortRef.current) {
-                resolve({ approvedTools: [] });
+                resolve({ approvedToolIds: [] });
                 return;
               }
-              approvalResolverRef.current = (approved) => resolve({ approvedTools: approved });
+              approvalResolverRef.current = (approved) => resolve({ approvedToolIds: approved });
               setPendingApproval(input);
             }),
         };
@@ -611,7 +636,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             args.apiKey,
             args.callbacks,
             args.imageAttachments as any,
-            args.nativeTools as ToolDefinition[]
+            args.nativeTools as ToolDefinition[],
+            runTurnSignal,
+            turnController
           );
         };
 
@@ -633,6 +660,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             );
           }
         }
+
+        const runtimeToolSettings = withEnabledTools(
+          applyToolRules(TOOL_SETTINGS, toolRules),
+          toolSettings.enabledTools,
+        );
 
         await runTurn(
           {
@@ -661,7 +693,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             },
             emitter,
             generateId,
-            toolSettings: applyToolRules(TOOL_SETTINGS, toolRules),
+            toolSettings: runtimeToolSettings,
             recordLeveling: (toolName, success) => {
               recordToolCall(toolName, success, 0);
               if (success && isScrapeLikeTool(toolName)) {
@@ -729,6 +761,16 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const userMessage = messages[userIndex];
       stopStreaming();
 
+      const truncatedConv = {
+        ...currentConversation,
+        messages: currentConversation.messages.slice(0, userIndex + 1),
+        updatedAt: Date.now(),
+      };
+      // Keep the ref in sync synchronously: sendMessage reads it because the
+      // callback closure still sees the pre-truncation conversations.
+      conversationsRef.current = conversationsRef.current.map((c) =>
+        c.id === truncatedConv.id ? truncatedConv : c
+      );
       setConversations((prev) =>
         prev.map((c) =>
           c.id === activeConversationId
@@ -738,15 +780,12 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       );
 
       if (isVaultConnected()) {
-        const truncatedConv = {
-          ...currentConversation,
-          messages: currentConversation.messages.slice(0, userIndex + 1),
-          updatedAt: Date.now(),
-        };
         saveConversationToVault(truncatedConv).catch(console.error);
       }
 
-      await sendMessage(userMessage.content, userMessage.attachments as any);
+      await sendMessage(userMessage.content, userMessage.attachments as any, undefined, undefined, {
+        reuseUserMessage: true,
+      });
     },
     [activeModel, activeConversationId, conversations, stopStreaming, sendMessage, setConversations]
   );
@@ -774,20 +813,30 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       if (lastUserIndex === -1) return;
 
       const attachments = messages[lastUserIndex].attachments;
+      const editedMessages = [...messages.slice(0, lastUserIndex + 1)];
+      editedMessages[lastUserIndex] = {
+        ...editedMessages[lastUserIndex],
+        content: newContent,
+        timestamp: Date.now(),
+      };
+      const editedConversation = {
+        ...currentConversation,
+        messages: editedMessages,
+        updatedAt: Date.now(),
+      };
+      // sendMessage reads conversationsRef synchronously, before React applies
+      // setConversations. Mirror the edit so it streams the edited history
+      // and reuses the edited user message instead of appending a duplicate.
+      conversationsRef.current = conversationsRef.current.map((c) =>
+        c.id === activeConversationId ? editedConversation : c
+      );
       setConversations((prev) =>
-        prev.map((c) => {
-          if (c.id !== activeConversationId) return c;
-          const updatedMessages = [...c.messages.slice(0, lastUserIndex + 1)];
-          updatedMessages[lastUserIndex] = {
-            ...updatedMessages[lastUserIndex],
-            content: newContent,
-            timestamp: Date.now(),
-          };
-          return { ...c, messages: updatedMessages };
-        })
+        prev.map((c) => (c.id === activeConversationId ? editedConversation : c))
       );
 
-      await sendMessage(newContent, attachments as any);
+      await sendMessage(newContent, attachments as any, undefined, undefined, {
+        reuseUserMessage: true,
+      });
     },
     [activeModel, activeConversationId, conversations, sendMessage, setConversations]
   );
@@ -814,6 +863,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     }
     if (userIndex === -1) return;
 
+    const truncatedRetryConv = {
+      ...currentConversation,
+      messages: currentConversation.messages.slice(0, lastErrorIndex),
+      updatedAt: Date.now(),
+    };
+    conversationsRef.current = conversationsRef.current.map((c) =>
+      c.id === truncatedRetryConv.id ? truncatedRetryConv : c
+    );
     const userMessage = messages[userIndex];
     setConversations((prev) =>
       prev.map((c) =>
@@ -821,7 +878,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       )
     );
 
-    await sendMessage(userMessage.content, userMessage.attachments as any);
+    await sendMessage(userMessage.content, userMessage.attachments as any, undefined, undefined, {
+      reuseUserMessage: true,
+    });
   }, [activeConversationId, conversations, sendMessage, setConversations]);
 
   const compareMessageWithModel = useCallback(
@@ -1130,6 +1189,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       {pendingApproval && (
         <ToolPermissionPrompt
           pendingTools={pendingApproval.toolCalls.map((tc) => ({
+            id: tc.id,
             name: tc.name,
             args: (tc.args && typeof tc.args === 'object' ? tc.args : {}) as Record<string, unknown>,
           }))}

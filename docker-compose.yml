@@ -24,10 +24,21 @@ services:
       context: ./scraper
       dockerfile: Dockerfile
     ports:
-      - "11235:11235"
+      # Bind to loopback: the frontend reaches the scraper over the compose
+      # network. Publishing it on all interfaces exposes an unauthenticated
+      # scraping/SSRF endpoint to the LAN.
+      - "127.0.0.1:11235:11235"
     environment:
       - PYTHONUNBUFFERED=1
+      # Bind inside the container to eth0, not loopback: Docker port mapping
+      # and compose networking cannot reach a server bound to 127.0.0.1.
+      - HOST=0.0.0.0
       - ALLOWED_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://frontend:80
+      # Fail closed: the scraper refuses to start unless auth is on and a
+      # token is supplied. Use the same key as the frontend's Crawl4AI API key
+      # — the browser sends it in the X-API-Token header.
+      - SCRAPER_REQUIRE_AUTH=1
+      - SCRAPER_API_TOKEN=${SCRAPER_API_TOKEN:?set SCRAPER_API_TOKEN}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:11235/health"]

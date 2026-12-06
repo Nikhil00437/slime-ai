@@ -3,6 +3,19 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ConversationProvider, useConversations } from '../store/ConversationContext';
 import { Conversation } from '../types';
+import {
+  deleteConversationFromVault,
+  loadConversationsFromVault,
+  saveConversationToVault,
+  isVaultConnected,
+} from '../api/vault';
+
+vi.mock('../api/vault', () => ({
+  loadConversationsFromVault: vi.fn(async () => []),
+  saveConversationToVault: vi.fn(async () => true),
+  deleteConversationFromVault: vi.fn(async () => true),
+  isVaultConnected: vi.fn(() => true),
+}));
 
 function TestComponent() {
   const {
@@ -98,6 +111,7 @@ function TestComponentWithInitial() {
 describe('ConversationContext', () => {
   beforeEach(() => {
     localStorage.clear();
+    vi.clearAllMocks();
   });
 
   it('provides initial empty state', () => {
@@ -146,6 +160,10 @@ describe('ConversationContext', () => {
 
     await user.click(screen.getByRole('button', { name: 'Delete First' }));
     expect(screen.getByTestId('count').textContent).toBe('1');
+    expect(vi.mocked(deleteConversationFromVault)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(deleteConversationFromVault)).toHaveBeenCalledWith(
+      expect.objectContaining({ id: expect.any(String) }),
+    );
   });
 
   it('clears all conversations', async () => {
@@ -162,6 +180,7 @@ describe('ConversationContext', () => {
     await user.click(screen.getByRole('button', { name: 'Clear All' }));
     expect(screen.getByTestId('count').textContent).toBe('0');
     expect(screen.getByTestId('active').textContent).toBe('none');
+    expect(vi.mocked(deleteConversationFromVault)).toHaveBeenCalledTimes(2);
   });
 
   it('toggles conversation pin', async () => {

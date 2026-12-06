@@ -25,10 +25,11 @@ export type ToolFlowDecision =
 /**
  * Decide what to do with a single tool call.
  *
- * Reads `TOOL_SETTINGS[name].rule` first, then
- * `TOOL_SETTINGS[name].requiresApproval`. Tools that are not in
- * `TOOL_SETTINGS` are treated as execute (they're outside the user's
- * configuration, so the conservative default is to run them).
+ * Reads `TOOL_SETTINGS[name].enabled` first: a tool the user disabled is
+ * denied even if its rule is `allow` or it does not require approval.
+ * Then reads `TOOL_SETTINGS[name].rule`, then `TOOL_SETTINGS[name].requiresApproval`.
+ * Tools that are not in `TOOL_SETTINGS` are treated as execute (they're
+ * outside the user's configuration, so the conservative default is to run them).
  *
  * Tests can pass a custom `settingsOverride` map to control the decision
  * without mutating the global `TOOL_SETTINGS` object.
@@ -40,6 +41,9 @@ export function decideToolFlow(
   const settings = settingsOverride ?? TOOL_SETTINGS;
   const s = settings[toolName];
   if (!s) return { kind: 'execute' };
+  if (s.enabled === false) {
+    return { kind: 'denied', toolName, reason: `${toolName} is disabled by the user` };
+  }
   if (s.rule === 'deny') {
     return { kind: 'denied', toolName, reason: `${toolName} is blocked by your tool rules` };
   }
@@ -95,5 +99,23 @@ export function applyToolRules(
       const rule = rules[name];
       return [name, rule ? { ...s, rule } : s];
     }),
+  );
+}
+
+/**
+ * Overlay the user's enabled/disable toggles onto a settings map. This is
+ * the runtime allowlist the orchestrator consults: the model may still emit
+ * a tool the user disabled, so execution must be gated here rather than
+ * only filtering the schema offered to the model.
+ */
+export function withEnabledTools(
+  settings: Record<string, ToolSettings>,
+  enabledTools: Record<string, boolean>,
+): Record<string, ToolSettings> {
+  return Object.fromEntries(
+    Object.entries(settings).map(([name, s]) => [
+      name,
+      enabledTools[name] === false ? { ...s, enabled: false } : s,
+    ]),
   );
 }

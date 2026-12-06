@@ -123,10 +123,12 @@ export const SlimeCompanion: React.FC<SlimeCompanionProps> = ({
   const liveSkin = useSelectedSkin();
   const activeSkin = activeSkinProp ?? liveSkin;
   const containerRef = React.useRef<HTMLDivElement>(null);
+  const quoteTimerRef = React.useRef<NodeJS.Timeout | null>(null);
+  const squishTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blinkTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isSquishing, setIsSquishing] = useState(false);
   const [isBlinking, setIsBlinking] = useState(false);
   const [activeQuote, setActiveQuote] = useState<string | null>(null);
-  const [quoteTimer, setQuoteTimer] = useState<NodeJS.Timeout | null>(null);
   const [isHovered, setIsHovered] = useState(false);
   const [happiness, setHappiness] = useState(85);
   const [resolvedPlacement, setResolvedPlacement] = useState<'top' | 'bottom' | 'right' | 'left'>('top');
@@ -137,11 +139,37 @@ export const SlimeCompanion: React.FC<SlimeCompanionProps> = ({
   useEffect(() => {
     const blinkInterval = setInterval(() => {
       setIsBlinking(true);
-      setTimeout(() => setIsBlinking(false), 180);
+      if (blinkTimerRef.current) clearTimeout(blinkTimerRef.current);
+      blinkTimerRef.current = setTimeout(() => {
+        blinkTimerRef.current = null;
+        setIsBlinking(false);
+      }, 180);
     }, 3600 + Math.random() * 2000);
 
-    return () => clearInterval(blinkInterval);
+    return () => {
+      clearInterval(blinkInterval);
+      if (blinkTimerRef.current) {
+        clearTimeout(blinkTimerRef.current);
+        blinkTimerRef.current = null;
+      }
+    };
   }, []);
+
+  // Clear pending click timers when unmounting so a quote/squish can't
+  // fire a state update after the mascot leaves the tree.
+  useEffect(
+    () => () => {
+      if (quoteTimerRef.current) {
+        clearTimeout(quoteTimerRef.current);
+        quoteTimerRef.current = null;
+      }
+      if (squishTimerRef.current) {
+        clearTimeout(squishTimerRef.current);
+        squishTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   // Update resolved bubble placement based on available headroom
   useEffect(() => {
@@ -175,16 +203,17 @@ export const SlimeCompanion: React.FC<SlimeCompanionProps> = ({
     const randomQuote = quotes[Math.floor(Math.random() * quotes.length)];
     setActiveQuote(randomQuote);
 
-    if (quoteTimer) clearTimeout(quoteTimer);
-    const newTimer = setTimeout(() => {
+    if (quoteTimerRef.current) clearTimeout(quoteTimerRef.current);
+    quoteTimerRef.current = setTimeout(() => {
+      quoteTimerRef.current = null;
       setActiveQuote(null);
     }, 3200);
-    setQuoteTimer(newTimer);
 
-    setTimeout(() => {
+    squishTimerRef.current = setTimeout(() => {
+      squishTimerRef.current = null;
       setIsSquishing(false);
     }, 300);
-  }, [mood, quoteTimer]);
+  }, [mood]);
 
   const sizePixels = {
     sm: { width: 36, height: 32, eyeR: 2.2, mouthW: 6 },

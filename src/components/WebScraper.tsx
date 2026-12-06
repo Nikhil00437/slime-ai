@@ -693,17 +693,25 @@ async function searchFirecrawl(
 }
 
 /* ── Real Page Scraping via Crawl4AI API ── */
-async function scrapePageWithCrawl4AI(
+export async function scrapePageWithCrawl4AI(
   url: string,
   signal?: AbortSignal,
   apiUrl = "http://localhost:11235",
   apiToken?: string
 ): Promise<{ title: string; content: string }> {
-  const controller = new AbortController();
-  if (signal) {
-    signal.addEventListener('abort', () => controller.abort());
+  if (signal?.aborted) {
+    throw new Error('Scrape cancelled');
   }
 
+  const controller = new AbortController();
+  let onAbort: (() => void) | null = null;
+  if (signal) {
+    const listener = () => controller.abort();
+    onAbort = listener;
+    signal.addEventListener('abort', listener, { once: true });
+  }
+
+  try {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiToken) {
     headers['X-API-Token'] = apiToken;
@@ -740,6 +748,9 @@ async function scrapePageWithCrawl4AI(
     title: result.title || 'Untitled',
     content: content.slice(0, 50000), // Limit content size
   };
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /* ── Real Page Scraping via Firecrawl API ── */
@@ -923,6 +934,7 @@ async function scrapePage(
   jinaApiKey?: string,
   crawl4aiUrl = 'http://localhost:11235',
   customScrapeEndpoint?: string, // custom endpoint template from provider config
+  crawl4aiApiKey = '',
 ): Promise<{ title: string; content: string }> {
   // QW #6: check the content cache first. The cache is
   // method-agnostic — the LLM cares about the parsed result, not
@@ -956,7 +968,7 @@ async function scrapePage(
     result = await scrapePageWithFirecrawl(url, firecrawlApiKey, firecrawlApiUrl, signal);
   } else if (scrapeMethod === 'crawl4ai') {
     try {
-      result = await scrapePageWithCrawl4AI(url, signal, crawl4aiUrl);
+      result = await scrapePageWithCrawl4AI(url, signal, crawl4aiUrl, crawl4aiApiKey);
     } catch (crawl4aiError) {
       console.warn('Crawl4AI failed, falling back to Jina:', crawl4aiError);
       // Fall through to Jina fallback
@@ -1407,6 +1419,7 @@ function WebScraper() {
             settings?.jinaApiKey,
             settings?.crawl4aiUrl,
             providerOverrides.scrapeEndpoint || undefined,
+            settings?.crawl4aiApiKey,
           );
           pages.push({
             title: scraped.title || r.title,

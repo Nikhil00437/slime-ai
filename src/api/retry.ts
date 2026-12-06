@@ -76,13 +76,22 @@ export function calculateRetryDelay(config: RetryConfig, attempt: number): numbe
  * Check if error is retryable
  */
 export function isRetryableError(error: string | number, config: RetryConfig): boolean {
-  // Network errors
-  if (typeof error === 'string') {
-    const networkErrors = ['fetch', 'network', 'timeout', 'connection', 'ECONNREFUSED', 'ENOTFOUND'];
-    return networkErrors.some(e => error.toLowerCase().includes(e.toLowerCase()));
+  if (typeof error === 'number') {
+    return config.retryableErrors.includes(error);
   }
-  // HTTP status codes
-  return config.retryableErrors.includes(error);
+  // Network errors
+  const networkErrors = ['fetch', 'network', 'timeout', 'connection', 'ECONNREFUSED', 'ENOTFOUND'];
+  if (networkErrors.some(e => error.toLowerCase().includes(e.toLowerCase()))) {
+    return true;
+  }
+  // Providers surface HTTP failures as strings such as "API error (429): ..."
+  // or "HTTP 503 ...". Extract the status so rate-limit/5xx responses are
+  // retryable instead of requiring the error to be exactly the numeric code.
+  const statusMatch = error.match(/(?:api error|http)\s*\(?(\d{3})\)?/i);
+  if (statusMatch) {
+    return config.retryableErrors.includes(Number(statusMatch[1]));
+  }
+  return false;
 }
 
 /**

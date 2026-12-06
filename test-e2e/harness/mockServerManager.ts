@@ -53,7 +53,7 @@ export class MockLlmManager {
   public type: 'node' | 'python';
 
   constructor(options: MockServerOptions = {}) {
-    this.port = options.port || 11434;
+    this.port = options.port ?? 11434;
     this.host = options.host || '127.0.0.1';
     this.type = options.type || 'node';
     this.url = `http://${this.host}:${this.port}`;
@@ -131,7 +131,7 @@ export class MockScraperManager {
   public type: 'node' | 'python';
 
   constructor(options: MockServerOptions = {}) {
-    this.port = options.port || 11235;
+    this.port = options.port ?? 11235;
     this.host = options.host || '127.0.0.1';
     this.type = options.type || 'node';
     this.url = `http://${this.host}:${this.port}`;
