@@ -87,6 +87,7 @@ jobs:
           context: ./scraper
           file: ./scraper/Dockerfile
           push: false
+          load: true
           tags: slime-ai-scraper:latest
 
       - name: Run Scraper Image Real-Crawl Smoke
