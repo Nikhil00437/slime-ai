@@ -2,13 +2,13 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
 
 jobs:
   lint-and-test-frontend:
-    name: Frontend (Lint, Typecheck & Tests)
+    name: Frontend (Typecheck, Tests & Build)
     runs-on: ubuntu-latest
 
     steps:
@@ -28,7 +28,7 @@ jobs:
         run: npm run typecheck
 
       - name: Run Vitest Unit Tests
-        run: npm run test
+        run: npm run test:run
 
       - name: Build Frontend
         run: npm run build
@@ -49,7 +49,6 @@ jobs:
 
       - name: Install Scraper Dependencies
         run: |
-          python -m pip install --upgrade pip
           pip install -r scraper/requirements.txt pytest httpx
 
       - name: Install Playwright Browsers
@@ -92,7 +91,7 @@ jobs:
 
       - name: Run Scraper Image Real-Crawl Smoke
         run: |
-          docker run -d --name slime-scraper-smoke             -e SCRAPER_API_TOKEN=smoke-token             -e SCRAPER_REQUIRE_AUTH=1             -p 11235:11235             slime-ai-scraper:latest
+          docker run -d --name slime-scraper-smoke             -e SCRAPER_API_TOKEN=smoke-token             -e SCRAPER_REQUIRE_AUTH=1             -p 127.0.0.1:11235:11235             slime-ai-scraper:latest
           for i in $(seq 1 60); do
             if curl -fsS http://localhost:11235/health >/dev/null 2>&1; then break; fi
             sleep 2

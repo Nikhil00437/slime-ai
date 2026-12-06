@@ -29,6 +29,11 @@ RUN playwright install chromium --with-deps
 # Copy application source
 COPY . .
 
+# Bind to all container interfaces: a loopback-bound server is unreachable
+# through Docker's published port mapping. Host-side exposure is controlled
+# by the publisher's bind address (compose/CI bind to 127.0.0.1).
+ENV HOST=0.0.0.0
+
 EXPOSE 11235
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
