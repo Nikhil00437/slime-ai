@@ -62,8 +62,8 @@ test-results/
 .env.local
 .env.*.local
 
-# Backup / snapshots
-backup/
+# Backup / snapshots (root only — bare `backup/` also ignores src/api/backup/)
+/backup/
 *.bak
 *.orig
 
