@@ -25,7 +25,9 @@ export const DEFAULT_FILE_CONFIG: FileValidationConfig = {
     'image/jpg',
     'image/gif',
     'image/webp',
-    'image/svg+xml',
+    // NOTE: image/svg+xml and text/html are deliberately not allowed by
+    // default — both are active-content types (script execution when the
+    // file is opened/rendered as a document).
     // Documents
     'application/pdf',
     'text/plain',
@@ -35,7 +37,6 @@ export const DEFAULT_FILE_CONFIG: FileValidationConfig = {
     // Code files
     'text/javascript',
     'text/typescript',
-    'text/html',
     'text/css',
     'text/x-python',
     'application/x-httpd-php',
@@ -80,9 +81,19 @@ export function validateFile(file: File, config: Partial<FileValidationConfig> =
     };
   }
 
-  // Check extension
-  const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
-  if (cfg.blockedExtensions.includes(ext)) {
+  // Check extension on a normalized name: strip any null-byte suffix and
+  // trailing dots/spaces first (OSes ignore those, so "evil.exe " or
+  // "evil.exe." must still match the blocked list).
+  const cleanName = file.name.replace(/\x00[\s\S]*$/, '').replace(/[\s.]+$/, '');
+  const dotIdx = cleanName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? cleanName.slice(dotIdx).toLowerCase() : '';
+  const blocked = new Set(
+    cfg.blockedExtensions.map((e) => {
+      const normalized = e.toLowerCase();
+      return normalized.startsWith('.') ? normalized : `.${normalized}`;
+    })
+  );
+  if (blocked.has(ext)) {
     return {
       valid: false,
       error: `File type "${ext}" is not allowed for security reasons`,

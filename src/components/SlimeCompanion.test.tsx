@@ -30,6 +30,37 @@ describe('SlimeCompanion component', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('re-clicking extends the squish instead of letting the first timer end it', () => {
+    vi.useFakeTimers();
+    render(<SlimeCompanion mood="idle" />);
+    const mascot = screen.getByLabelText(/Slime AI Companion Mascot/i);
+
+    fireEvent.click(mascot);
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    fireEvent.click(mascot);
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+
+    // 400ms after the first click but only 200ms after the second: the
+    // squish from the second click must still be active. (The class lives
+    // on the <svg>, whose className is an SVGAnimatedString — use the
+    // attribute instead.)
+    const hasSquishClass = () =>
+      [...document.querySelectorAll('*')].some((el) =>
+        (el.getAttribute('class') ?? '').includes('scale-y-75')
+      );
+    expect(screen.getByTestId('slime-dialogue-bubble')).toBeInTheDocument();
+    expect(hasSquishClass()).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(hasSquishClass()).toBe(false);
+  });
+
   it('clears the pending blink timer on unmount', () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(0);

@@ -925,7 +925,7 @@ function getScrapeCache(): ContentCache {
 }
 
 /* ── Unified Scrape Function with Fallback ── */
-async function scrapePage(
+export async function scrapePage(
   url: string,
   signal?: AbortSignal,
   scrapeMethod: 'jina' | 'crawl4ai' | 'firecrawl' = 'jina',
@@ -936,6 +936,10 @@ async function scrapePage(
   customScrapeEndpoint?: string, // custom endpoint template from provider config
   crawl4aiApiKey = '',
 ): Promise<{ title: string; content: string }> {
+  if (signal?.aborted) {
+    throw new Error('Scrape cancelled');
+  }
+
   // QW #6: check the content cache first. The cache is
   // method-agnostic — the LLM cares about the parsed result, not
   // which backend produced it. A user who wants a fresh fetch can
@@ -943,6 +947,9 @@ async function scrapePage(
   const cache = getScrapeCache();
   const cached = await cache.get(url);
   if (cached) {
+    if (signal?.aborted) {
+      throw new Error('Scrape cancelled');
+    }
     try {
       const parsed = JSON.parse(cached.body) as { title: string; content: string };
       if (parsed && typeof parsed.title === 'string' && typeof parsed.content === 'string') {
@@ -1275,18 +1282,19 @@ function WebScraper() {
   // Check crawl4ai API availability on mount (Harden using safe compatible timeouts)
   useEffect(() => {
     const checkCrawl4AI = async () => {
+      const baseUrl = (settings?.crawl4aiUrl || 'http://localhost:11235').replace(/\/$/, '');
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
       try {
-        const baseUrl = (settings?.crawl4aiUrl || 'http://localhost:11235').replace(/\/$/, '');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3000);
-        const response = await fetch(`${baseUrl}/health`, { 
+        const response = await fetch(`${baseUrl}/health`, {
           method: 'GET',
           signal: controller.signal
         });
-        clearTimeout(timeoutId);
         setIsCrawl4AIAvailable(response.ok);
       } catch {
         setIsCrawl4AIAvailable(false);
+      } finally {
+        clearTimeout(timeoutId);
       }
     };
     checkCrawl4AI();
@@ -1398,15 +1406,22 @@ function WebScraper() {
   }, []);
 
   /* ── Scraper handlers ── */
+  const scrapeAbortRef = useRef<AbortController | null>(null);
+  const handleStopScraping = useCallback(() => {
+    scrapeAbortRef.current?.abort();
+  }, []);
+
   const handleScrape = useCallback(async () => {
     const urlsToScrape = selectedUrls.size > 0 ? selectedUrls : new Set(results.map(r => r.url));
     if (urlsToScrape.size === 0) return;
     setIsScraping(true);
     const pages: ScrapedPage[] = [];
     const abortController = new AbortController();
-    
+    scrapeAbortRef.current = abortController;
+
     try {
       for (const r of results) {
+        if (abortController.signal.aborted) break;
         if (!urlsToScrape.has(r.url)) continue;
         
         try {
@@ -1429,6 +1444,7 @@ function WebScraper() {
             scrapedAt: new Date().toISOString(),
           });
         } catch (err) {
+          if (abortController.signal.aborted) break;
           console.error(`Failed to scrape ${r.url}:`, err);
           // Add with original data as fallback
           pages.push({
@@ -1444,7 +1460,10 @@ function WebScraper() {
     } catch (err) {
       console.error('Scraping failed:', err);
     }
-    
+
+    if (scrapeAbortRef.current === abortController) {
+      scrapeAbortRef.current = null;
+    }
     setScrapedPages(pages);
     setIsScraping(false);
     setScrapeDone(true);
@@ -2009,6 +2028,16 @@ function WebScraper() {
                                 ? `Scraping (${scrapedPages.length}/${selectedUrls.size})…`
                                 : `Scrape ${selectedUrls.size} Page${selectedUrls.size !== 1 ? "s" : ""}`}
                             </button>
+                            {isScraping && (
+                              <button
+                                onClick={handleStopScraping}
+                                className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium
+                                           bg-red-700/80 hover:bg-red-600/80 text-white cursor-pointer"
+                              >
+                                <X size={15} />
+                                Stop
+                              </button>
+                            )}
                           </>
                         )}
                       </>

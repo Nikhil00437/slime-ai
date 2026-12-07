@@ -36,6 +36,8 @@ mermaid.initialize({
   securityLevel: 'strict',
 });
 
+let mermaidRenderSeq = 0;
+
 interface MermaidDiagramProps {
   code: string;
   id?: string;
@@ -47,7 +49,14 @@ export function MermaidDiagram({ code, id }: MermaidDiagramProps) {
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [svg, setSvg] = useState<string | null>(null);
-  const diagramId = useRef(id || `mermaid-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    []
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -57,7 +66,10 @@ export function MermaidDiagram({ code, id }: MermaidDiagramProps) {
 
       try {
         setError(null);
-        const { svg } = await mermaid.render(diagramId.current, code.trim());
+        // Unique per call: concurrent renders sharing one id collide in
+        // mermaid's temporary DOM node.
+        const renderId = `${id || 'mermaid'}-${++mermaidRenderSeq}`;
+        const { svg } = await mermaid.render(renderId, code.trim());
         if (mounted) {
           setSvg(svg);
         }
@@ -73,13 +85,17 @@ export function MermaidDiagram({ code, id }: MermaidDiagramProps) {
     return () => {
       mounted = false;
     };
-  }, [code]);
+  }, [code, id]);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(code);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     } catch {}
   };
 

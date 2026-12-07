@@ -9,7 +9,7 @@
  * `hasFileSystemAccess` check before showing the
  * "Connect Vault" button).
  */
-import { describe, it, expect, beforeEach, beforeAll } from 'vitest';
+import { describe, it, expect, beforeEach, beforeAll, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import type { Conversation } from '../types';
 import {
@@ -24,8 +24,24 @@ import {
   vaultRegistryNames,
   initVault,
   saveConversationToVault,
+  diagnoseVault,
 } from './vault';
 import { getIndexedDBVault } from './vaultFallback';
+
+// jsdom's unknown browser does not require fallback; force it so initVault
+// selects IndexedDB mode for the storage-backed describes below.
+vi.mock('./browserDetection', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./browserDetection')>();
+  return {
+    ...actual,
+    requiresFallbackMode: () => true,
+    getBrowserCapabilities: () => ({
+      ...actual.getBrowserCapabilities(),
+      supportsFileSystemAccess: false,
+      requiresFallback: true,
+    }),
+  };
+});
 
 describe('vault — initial state and getters', () => {
   beforeEach(() => {
@@ -132,5 +148,33 @@ describe('vault — attachment writes validate the conversation id first', () =>
     const vault = getIndexedDBVault();
     expect(vault).not.toBeNull();
     expect(await vault!.readFile('attachments/../../escape/photo.png')).toBeNull();
+  });
+});
+
+describe('vault — diagnostics corrupt counting', () => {
+  beforeAll(async () => {
+    await initVault();
+  });
+
+  it('counts parked .md.corrupt files', async () => {
+    const vault = getIndexedDBVault();
+    expect(vault).not.toBeNull();
+    const encoder = new TextEncoder();
+    await vault!.saveFile(
+      'chats/2026-01-01-good.md',
+      encoder.encode(
+        '---\nid: "good-1"\ntitle: "Good"\nmodel: "llama3"\nprovider: "ollama"\ncreatedAt: 1700000000000\nupdatedAt: 1700000000000\n---\n\n## User (2023-11-14 22:13:20)\n\nhello\n'
+      ).buffer
+    );
+    await vault!.saveFile(
+      'chats/2026-01-01-bad.md.corrupt',
+      encoder.encode('garbage{{{').buffer
+    );
+
+    const diagnostics = await diagnoseVault();
+
+    expect(diagnostics.corruptCount).toBe(1);
+    expect(diagnostics.chatFileCount).toBe(2);
+    expect(diagnostics.parseableCount).toBe(1);
   });
 });

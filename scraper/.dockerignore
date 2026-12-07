@@ -1,0 +1,8 @@
+# Build context for the scraper Dockerfile (scraper/).
+__pycache__
+*.pyc
+venv
+.venv
+.pytest_cache
+test_*.py
+README.md

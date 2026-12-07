@@ -762,10 +762,14 @@ export async function diagnoseVault(): Promise<VaultDiagnostics> {
   if (currentVaultState.isFallbackMode && indexedDBVault) {
     const files = await indexedDBVault.listFiles('');
     for (const f of files) {
-      if (f.startsWith(`${CHATS_FOLDER}/`) && f.endsWith('.md')) {
-        chatFileCount++;
-        if (f.endsWith('.corrupt')) corruptCount++;
-        else {
+      if (f.startsWith(`${CHATS_FOLDER}/`)) {
+        // Parked files are `<name>.md.corrupt` — check corrupt before .md,
+        // or they fall through both filters and corruptCount stays 0.
+        if (f.endsWith('.corrupt')) {
+          chatFileCount++;
+          corruptCount++;
+        } else if (f.endsWith('.md')) {
+          chatFileCount++;
           const bytes = await indexedDBVault.readFile(f);
           if (bytes && markdownToConversation(new TextDecoder().decode(bytes), f)) parseableCount++;
         }
@@ -781,7 +785,10 @@ export async function diagnoseVault(): Promise<VaultDiagnostics> {
     if (handle) {
       const chatsFolder = await getOrCreateFolder(handle, CHATS_FOLDER);
       for await (const entry of (chatsFolder as any).values()) {
-        if (entry.kind !== 'file' || !entry.name.endsWith('.md')) continue;
+        if (entry.kind !== 'file') continue;
+        // Parked files are `<name>.md.corrupt`: let them past the .md filter
+        // so they count as corrupt instead of vanishing from diagnostics.
+        if (!entry.name.endsWith('.md') && !entry.name.endsWith('.corrupt')) continue;
         chatFileCount++;
         if (entry.name.endsWith('.corrupt')) {
           corruptCount++;

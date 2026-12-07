@@ -37,6 +37,14 @@ Every module documents its file-by-file mapping and mapping decisions in
 
 Requirements: Visual Studio 2022 (MSVC x64), CMake ≥ 3.20. Windows 10/11.
 
+The hosted UI is the prebuilt Vite bundle in `ui-dist/` (gitignored build
+output — regenerate after web changes, from this directory):
+
+```
+npm --prefix .. run build
+cp -r ../dist/. ui-dist/
+```
+
 ```
 cmake -S . -B build -G "Visual Studio 17 2022"
 cmake --build build --config Release

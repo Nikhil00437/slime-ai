@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import 'fake-indexeddb/auto';
 import { IndexedDBVault } from './vaultFallback';
 
 type FakeRequest = {
@@ -86,5 +87,44 @@ describe('IndexedDBVault write durability', () => {
     tx.onabort?.(new Event('abort'));
 
     await expect(promise).rejects.toThrow('QuotaExceededError');
+  });
+});
+
+describe('importFromExport path validation', () => {
+  it('skips unsafe paths and malformed entries', async () => {
+    if (typeof Blob.prototype.text !== 'function') {
+      // jsdom Blob lacks .text(); polyfill via FileReader for the import call.
+      (Blob.prototype as unknown as Record<string, unknown>).text = function () {
+        return new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as string);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsText(this);
+        });
+      };
+    }
+    const vault = new IndexedDBVault('import-test-db', 'files', 'metadata');
+    const blob = new Blob([
+      JSON.stringify({
+        files: [
+          { path: 'chats/2026-01-01-good.md', content: [104, 105] },
+          { path: '../../escape.md', content: [120] },
+          { path: 'chats/../../escape.md', content: [120] },
+          { path: '/abs/path.md', content: [120] },
+          { path: 'memory/ok.md', content: 'not-an-array' },
+          { path: 123, content: [1] },
+        ],
+      }),
+    ], { type: 'application/json' });
+
+    const imported = await vault.importFromExport(blob);
+
+    expect(imported).toBe(1);
+    const good = await vault.readFile('chats/2026-01-01-good.md');
+    expect(good).not.toBeNull();
+    expect(new TextDecoder().decode(good!)).toBe('hi');
+    expect(await vault.readFile('../../escape.md')).toBeNull();
+    expect(await vault.readFile('chats/../../escape.md')).toBeNull();
+    vault.close();
   });
 });

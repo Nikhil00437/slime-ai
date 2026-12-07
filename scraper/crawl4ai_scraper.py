@@ -25,6 +25,10 @@ from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
 from crawl4ai.content_filter_strategy import PruningContentFilter
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
+from search_client import parse_ddg_html_markdown
+from search_client import search_duckduckgo as _shared_search_duckduckgo
+from urllib.parse import quote_plus
+
 
 # Configuration
 OUTPUT_DIR = "slime-ai/webscrape"
@@ -130,33 +134,21 @@ class WebSearchAndScrape:
     
     async def search_duckduckgo(self, query: str, max_results: int = MAX_PAGES) -> list[dict]:
         """Search DuckDuckGo and return results."""
-        from duckduckgo_search import DDGS
-        
-        results = []
         try:
-            with DDGS() as ddgs:
-                for r in ddgs.text(query, max_results=max_results):
-                    results.append({
-                        "title": r.get("title", ""),
-                        "url": r.get("href", r.get("link", "")),
-                        "snippet": r.get("body", "")
-                    })
+            import duckduckgo_search  # noqa: F401
         except ImportError:
             print("duckduckgo-search not available, using fallback...")
-            # Fallback to direct search via crawl4ai on search engine results
-            search_url = f"https://duckduckgo.com/html/?q={query}"
+            # Fallback: scrape the HTML results page and parse real result
+            # links out of it (the query must be URL-encoded first).
+            search_url = f"https://duckduckgo.com/html/?q={quote_plus(query)}"
             result = await self.scraper.scrape_url(search_url)
             if result and result.get("success"):
-                # Parse results from the page
-                content = result.get("fit_markdown", "")
-                # This is a simplified fallback
-                results.append({
-                    "title": f"Search results for: {query}",
-                    "url": search_url,
-                    "snippet": "See search results page"
-                })
-        
-        return results
+                content = result.get("fit_markdown", "") or result.get("content", "")
+                return parse_ddg_html_markdown(content, max_results)
+            return []
+
+        # Shared path: non-blocking (worker thread) + URL-validated results.
+        return await _shared_search_duckduckgo(query, max_results)
     
     async def search_and_scrape(self, query: str, max_results: int = MAX_PAGES) -> dict:
         """Complete search and scrape workflow."""

@@ -90,6 +90,44 @@ describe('memory — working memory buffer', () => {
     expect(results[0].content).toContain('TypeScript');
   });
 
+  it('keeps tokenCount in sync with serialized items after trimming', () => {
+    setWorkingMemorySettings({ maxTokens: 30, autoSummarize: false });
+    addToWorkingMemory('alpha beta gamma delta');
+    addToWorkingMemory('one two three four');
+    addToWorkingMemory('five six seven eight');
+
+    const state = getWorkingMemory();
+    expect(state.tokenCount).toBeLessThanOrEqual(state.maxTokens);
+    expect(state.tokenCount).toBe(Math.ceil(JSON.stringify(state.items).length / 4));
+  });
+
+  it('keeps tokenCount in sync after removeFromWorkingMemory', () => {
+    setWorkingMemorySettings({ autoSummarize: false });
+    addToWorkingMemory('keep this one please');
+    addToWorkingMemory('remove this one please');
+    const id = getWorkingMemory().items[0].id;
+
+    removeFromWorkingMemory(id);
+
+    const state = getWorkingMemory();
+    expect(state.tokenCount).toBe(Math.ceil(JSON.stringify(state.items).length / 4));
+  });
+
+  it('auto-summarization compacts old items into a summary', () => {
+    setWorkingMemorySettings({ autoSummarize: true, summarizeAfter: 12, maxTokens: 100000 });
+    addToWorkingMemory('old fact one about cats');
+    addToWorkingMemory('old fact two about dogs');
+    for (let i = 3; i <= 11; i++) addToWorkingMemory(`filler ${i}`);
+    addToWorkingMemory('recent fact about birds');
+
+    const items = getWorkingMemory().items;
+    expect(items.length).toBeLessThan(12);
+    expect(items.some((i) => i.content.startsWith('[Summary'))).toBe(true);
+    expect(items.some((i) => i.content.includes('old fact one about cats'))).toBe(true);
+    expect(items.some((i) => i.content.includes('old fact two about dogs'))).toBe(true);
+    expect(items.some((i) => i.content === 'recent fact about birds')).toBe(true);
+  });
+
   it('setWorkingMemorySettings merges partial settings', () => {
     setWorkingMemorySettings({ maxTokens: 1234, autoSummarize: false });
     const state = getWorkingMemory();

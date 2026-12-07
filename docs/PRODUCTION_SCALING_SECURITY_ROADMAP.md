@@ -4,6 +4,20 @@ Generated: 2026-08-01
 Project: https://github.com/Nikhil00437/slime-ai  
 Owner: Nikhil
 
+> **Status update (2026-12-07):** The assessment below was written 2026-08-01
+> and is retained as a historical record. Implemented since then: SSRF
+> protection in the web app (`src/api/web/ssrfGuard.ts`) and the scraper
+> (`scraper/ssrf_guard.py`, including redirect revalidation); CI/CD gates
+> (`.github/workflows/ci.yml`, `security.yml`); containerization (Dockerfiles
+> + compose with the scraper port published on loopback only and fail-closed
+> token auth); scraper rate limiting and a 1MB request-body cap; strict
+> scraper CORS origin list (no wildcard); Gemini key sent via the
+> `x-goog-api-key` header instead of the URL; Electron navigation guard.
+> Still open: no auth layer or multi-tenancy (by design — local-first), API
+> keys stored client-side (local-first tradeoff), no Electron packaging
+> config yet (electron-builder not configured), prompt-injection defenses
+> remain heuristic, and no observability beyond local logs.
+
 ---
 
 ## Table of Contents

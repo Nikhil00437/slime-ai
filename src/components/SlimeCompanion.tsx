@@ -209,6 +209,7 @@ export const SlimeCompanion: React.FC<SlimeCompanionProps> = ({
       setActiveQuote(null);
     }, 3200);
 
+    if (squishTimerRef.current) clearTimeout(squishTimerRef.current);
     squishTimerRef.current = setTimeout(() => {
       squishTimerRef.current = null;
       setIsSquishing(false);

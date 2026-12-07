@@ -136,8 +136,7 @@ export function addToWorkingMemory(content: string, important = false): void {
   workingMemory.items.unshift(item);
   
   // Update token count estimate
-  const totalTokens = estimateTokens(JSON.stringify(workingMemory.items));
-  workingMemory.tokenCount = totalTokens;
+  syncTokenCount();
   
   turnCount++;
   
@@ -146,12 +145,12 @@ export function addToWorkingMemory(content: string, important = false): void {
     triggerSummarization();
   }
   
-  // Trim if over budget
+  // Trim if over budget. Recompute from the serialized items after each
+  // eviction: subtracting only the removed content under-counts the JSON
+  // overhead (ids, timestamps, keys) and drifts from the true estimate.
   while (workingMemory.tokenCount > workingMemory.maxTokens && workingMemory.items.length > 0) {
-    const removed = workingMemory.items.pop();
-    if (removed) {
-      workingMemory.tokenCount -= estimateTokens(removed.content);
-    }
+    workingMemory.items.pop();
+    syncTokenCount();
   }
 }
 
@@ -159,14 +158,16 @@ export function markImportant(itemId: string): void {
   workingMemory.items = workingMemory.items.map(i =>
     i.id === itemId ? { ...i, important: true } : i
   );
+  syncTokenCount();
 }
 
 export function removeFromWorkingMemory(itemId: string): void {
-  const item = workingMemory.items.find(i => i.id === itemId);
-  if (item) {
-    workingMemory.tokenCount -= estimateTokens(item.content);
-  }
   workingMemory.items = workingMemory.items.filter(i => i.id !== itemId);
+  syncTokenCount();
+}
+
+function syncTokenCount(): void {
+  workingMemory.tokenCount = estimateTokens(JSON.stringify(workingMemory.items));
 }
 
 export function clearWorkingMemory(): void {
@@ -185,17 +186,26 @@ function estimateTokens(text: string): number {
 
 async function triggerSummarization(): Promise<void> {
   if (workingMemory.items.length < 3) return;
-  
-  const importantItems = workingMemory.items.filter(i => i.important);
-  const oldItems = workingMemory.items.filter(i => i.turnsAgo > 5);
-  
-  if (importantItems.length === 0 && oldItems.length === 0) {
+
+  // Compact stale, non-important items into a single summary item instead
+  // of only resetting the counter. Important items are never folded.
+  const oldItems = workingMemory.items.filter(i => !i.important && i.turnsAgo > 5);
+  if (oldItems.length === 0) {
     turnCount = 0;
     return;
   }
-  
-  // Summarization would happen here - for now just reset count
-  console.log('[Memory] Triggered summarization, important items:', importantItems.length);
+
+  const summaryItem: WorkingMemoryItem = {
+    id: `wm-summary-${Date.now()}`,
+    content: `[Summary of earlier working memory] ${oldItems.map(i => i.content).join(' | ').slice(0, 1000)}`,
+    // Marked important so later summarizations do not re-fold the summary.
+    important: true,
+    createdAt: Math.min(...oldItems.map(i => i.createdAt)),
+    turnsAgo: Math.max(...oldItems.map(i => i.turnsAgo)),
+  };
+  const oldIds = new Set(oldItems.map(i => i.id));
+  workingMemory.items = [...workingMemory.items.filter(i => !oldIds.has(i.id)), summaryItem];
+  syncTokenCount();
   turnCount = 0;
 }
 

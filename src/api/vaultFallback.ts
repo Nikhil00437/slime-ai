@@ -20,6 +20,25 @@ export interface VaultFile {
   updatedAt: number;
 }
 
+const IMPORT_ALLOWED_PREFIXES = ['chats/', 'attachments/', 'memory/', 'webscrape/', 'data/', '.trash/'];
+
+/**
+ * A vault-relative import path must stay inside the vault: relative POSIX
+ * path, no traversal/absolute/backslash tricks, under a known vault folder
+ * (or a single root-level file name).
+ */
+function isSafeImportPath(path: unknown): path is string {
+  if (typeof path !== 'string' || path.length === 0 || path.length > 1024) return false;
+  if (path.includes('\\') || path.includes('\0')) return false;
+  const segments = path.split('/');
+  if (segments.some((s) => s === '' || s === '.' || s === '..')) return false;
+  return segments.length === 1 || IMPORT_ALLOWED_PREFIXES.some((p) => path.startsWith(p));
+}
+
+function isByteArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every((n) => Number.isInteger(n) && n >= 0 && n <= 255);
+}
+
 export interface VaultMetadata {
   key: string;
   value: string | number | boolean;
@@ -360,6 +379,12 @@ export class IndexedDBVault {
 
     let imported = 0;
     for (const file of exportData.files) {
+      // Never trust paths/content from an imported file: a tampered export
+      // must not overwrite arbitrary vault keys or crash the import midway.
+      if (!isSafeImportPath(file?.path) || !isByteArray(file?.content)) {
+        console.warn('[IndexedDBVault] Skipping unsafe or malformed export entry:', file?.path);
+        continue;
+      }
       const content = new Uint8Array(file.content).buffer;
       await this.saveFile(file.path, content);
       imported++;

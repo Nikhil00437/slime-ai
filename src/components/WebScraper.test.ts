@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { scrapePageWithCrawl4AI } from './WebScraper';
+import { scrapePage, scrapePageWithCrawl4AI } from './WebScraper';
 
 describe('scrapePageWithCrawl4AI', () => {
   afterEach(() => {
@@ -100,5 +100,21 @@ describe('scrapePageWithCrawl4AI', () => {
     ).rejects.toThrow('Crawl4AI API failed: 500');
 
     expect(removeEventListener).toHaveBeenCalledWith('abort', listeners[0]);
+  });
+
+  it('rejects immediately when the scrape signal is already aborted', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      text: async () => 'should not be fetched',
+    }));
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      scrapePage('https://example.com/aborted-at-entry', controller.signal)
+    ).rejects.toThrow('Scrape cancelled');
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

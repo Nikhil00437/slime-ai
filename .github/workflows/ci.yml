@@ -60,6 +60,9 @@ jobs:
           python3 scraper/test_token_auth.py
           python3 scraper/test_ssrf_guard.py
           python3 scraper/test_search_client.py
+          python3 scraper/test_rate_limit.py
+          python3 scraper/test_body_limit.py
+          python3 scraper/test_crawler_cache.py
           pytest -q scraper/test_real_crawl.py
 
   docker-build:

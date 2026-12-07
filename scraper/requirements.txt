@@ -1,16 +1,18 @@
 # Crawl4AI Scraper Dependencies
 # Install with: pip install -r requirements.txt
+# Pinned exactly for reproducible builds (CI installs these and runs the
+# real-crawl smoke). Bump deliberately and re-run pip-audit + CI smoke.
 
 # Core crawl4ai
-crawl4ai
+crawl4ai==0.9.6
 
 # Web search
-duckduckgo-search
+duckduckgo-search==8.1.1
 
 # API server
-fastapi
-uvicorn
-slowapi
+fastapi==0.165.2
+uvicorn==0.55.0
+slowapi==0.1.10
 
 # Optional: for advanced features
 # crawl4ai[torch]    # For PyTorch-based features

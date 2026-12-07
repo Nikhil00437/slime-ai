@@ -10,7 +10,9 @@ without the full server stack installed.
 
 import asyncio
 import logging
+import re
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 from ssrf_guard import validate_url
 
@@ -29,6 +31,30 @@ def _search_sync(query: str, max_results: int) -> list[dict]:
                 results.append({"title": r.get("title", ""), "url": safe_url, "snippet": r.get("body", "")})
             except ValueError:
                 continue  # Skip unsafe search result URLs
+    return results
+
+
+def parse_ddg_html_markdown(content: str, max_results: int) -> list[dict]:
+    """Extract result links from a scraped DuckDuckGo HTML results page.
+
+    Result links are `uddg` redirects; decode them to the real target and
+    drop DuckDuckGo-internal navigation links.
+    """
+    results: list[dict] = []
+    seen: set[str] = set()
+    for title, url in re.findall(r"\[([^\]]+)\]\((https?://[^)]+)\)", content or ""):
+        parsed = urlparse(url)
+        if parsed.hostname and parsed.hostname.endswith("duckduckgo.com"):
+            uddg = parse_qs(parsed.query).get("uddg")
+            if not uddg:
+                continue
+            url = uddg[0]
+        if url in seen:
+            continue
+        seen.add(url)
+        results.append({"title": title.strip(), "url": url, "snippet": ""})
+        if len(results) >= max_results:
+            break
     return results
 
 

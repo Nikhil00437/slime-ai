@@ -13,19 +13,31 @@ Security features:
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import sys
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Callable
+
+# Fail fast when the operator opts into requiring auth but forgot the token;
+# otherwise the scraper would start open despite SCRAPER_REQUIRE_AUTH=1.
+# This must run before any third-party imports (uvicorn/fastapi/crawl4ai)
+# so the refusal works even in a bare environment without dependencies.
+if os.environ.get("SCRAPER_REQUIRE_AUTH") == "1" and not os.environ.get("SCRAPER_API_TOKEN"):
+    print(
+        "ERROR: SCRAPER_REQUIRE_AUTH=1 requires SCRAPER_API_TOKEN to be set; "
+        "refusing to start with an open scraper.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
-from starlette.middleware.base import BaseHTTPMiddleware
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -43,18 +55,14 @@ except ImportError:
     limiter = None
     HAS_SLOWAPI = False
 
-# Crawl4AI imports
-# Fail fast when the operator opts into requiring auth but forgot the token;
-# otherwise the scraper would start open despite SCRAPER_REQUIRE_AUTH=1.
-if os.environ.get("SCRAPER_REQUIRE_AUTH") == "1" and not os.environ.get("SCRAPER_API_TOKEN"):
-    print(
-        "ERROR: SCRAPER_REQUIRE_AUTH=1 requires SCRAPER_API_TOKEN to be set; "
-        "refusing to start with an open scraper.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
 
-from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+def rate_limit(limit: str) -> Callable:
+    """Apply a slowapi limit when available; pass through unchanged otherwise."""
+    return limiter.limit(limit) if limiter else (lambda fn: fn)
+
+
+# Crawl4AI imports
+from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode
 from crawl4ai.content_filter_strategy import PruningContentFilter
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
@@ -63,12 +71,74 @@ from ssrf_guard import resolve_safe_url, validate_url
 
 
 # Request size limiting middleware (1MB max payload)
-class SizeLimitMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > 1_048_576:
-            return JSONResponse(status_code=413, content={"detail": "Request payload too large (max 1MB)"})
-        return await call_next(request)
+class SizeLimitMiddleware:
+    """Pure ASGI body-size cap (max 1MB).
+
+    Buffers the request body (bounded by the cap) before calling downstream,
+    so chunked bodies without Content-Length are enforced too, a malformed
+    Content-Length is a 400 rather than a 500, and downstream always sees
+    the exact original bytes.
+    """
+
+    def __init__(self, app, max_bytes: int = 1_048_576):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get("headers") or []}
+        declared = headers.get(b"content-length")
+        if declared is not None:
+            try:
+                declared_len = int(declared)
+            except ValueError:
+                await self._send_error(send, 400, "Invalid Content-Length header")
+                return
+            if declared_len > self.max_bytes:
+                await self._send_error(send, 413, "Request payload too large (max 1MB)")
+                return
+
+        body = b""
+        complete = False
+        while not complete:
+            message = await receive()
+            if message["type"] == "http.request":
+                body += message.get("body", b"")
+                if len(body) > self.max_bytes:
+                    await self._send_error(send, 413, "Request payload too large (max 1MB)")
+                    return
+                complete = not message.get("more_body", False)
+            elif message["type"] == "http.disconnect":
+                return
+            else:
+                complete = True
+
+        replay = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive_replay():
+            if replay:
+                return replay.pop(0)
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, receive_replay, send)
+
+    @staticmethod
+    async def _send_error(send, status: int, detail: str) -> None:
+        payload = json.dumps({"detail": detail}).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
 
 
 # Initialize FastAPI
@@ -161,13 +231,25 @@ class SearchResponse(BaseModel):
 
 # Concurrency control & Crawler state
 BROWSER_SEMAPHORE = asyncio.Semaphore(3)  # Limit to 3 concurrent browser instances
-crawler: Optional[AsyncWebCrawler] = None
+crawlers: dict[bool, AsyncWebCrawler] = {}
+CRAWLER_LOCK = asyncio.Lock()
 
 
 async def get_crawler(headless: bool = True) -> AsyncWebCrawler:
-    """Get or create shared AsyncWebCrawler instance."""
-    global crawler
-    if crawler is None:
+    """Get or create the shared AsyncWebCrawler for this headless mode.
+
+    One crawler per mode: a cached headless instance must never silently
+    serve a headless=False request (or vice versa). Only successfully
+    started instances enter the cache, so a failed start() is retried
+    fresh on the next call instead of poisoning every later request.
+    """
+    existing = crawlers.get(headless)
+    if existing is not None:
+        return existing
+    async with CRAWLER_LOCK:
+        existing = crawlers.get(headless)
+        if existing is not None:
+            return existing
         browser_config = BrowserConfig(
             headless=headless,
             viewport_width=1280,
@@ -181,9 +263,17 @@ async def get_crawler(headless: bool = True) -> AsyncWebCrawler:
                 "--no-first-run",
             ],
         )
-        crawler = AsyncWebCrawler(config=browser_config)
-        await crawler.start()
-    return crawler
+        instance = AsyncWebCrawler(config=browser_config)
+        try:
+            await instance.start()
+        except Exception:
+            try:
+                await instance.close()
+            except Exception:
+                pass
+            raise
+        crawlers[headless] = instance
+        return instance
 
 
 async def scrape_single_url(url: str, crawler_instance: AsyncWebCrawler) -> dict:
@@ -248,6 +338,7 @@ async def health_check():
 
 
 @app.post("/scrape", response_model=ScrapeResponse)
+@rate_limit("60/minute")
 async def scrape_urls(request_data: ScrapeRequest, request: Request):
     """Scrape a list of URLs using crawl4ai."""
     crawler_instance = await get_crawler(request_data.headless)
@@ -270,6 +361,7 @@ async def scrape_urls(request_data: ScrapeRequest, request: Request):
 
 
 @app.post("/search", response_model=SearchResponse)
+@rate_limit("30/minute")
 async def search_and_scrape(request_data: SearchRequest, request: Request):
     """Search DuckDuckGo and scrape the results."""
     logger.info(f"Searching for: '{request_data.query}'")
@@ -307,10 +399,12 @@ async def search_and_scrape(request_data: SearchRequest, request: Request):
 @app.on_event("shutdown")
 async def shutdown_event():
     """Cleanup crawler resources on shutdown."""
-    global crawler
-    if crawler:
-        await crawler.close()
-        crawler = None
+    for instance in list(crawlers.values()):
+        try:
+            await instance.close()
+        except Exception:
+            pass
+    crawlers.clear()
 
 
 if __name__ == "__main__":

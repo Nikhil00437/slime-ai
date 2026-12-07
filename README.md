@@ -65,7 +65,8 @@ Slime-AI/
 │   ├── api/                      # 30+ modules (LLM providers, browser automation, search, memory)
 │   │   ├── providers.ts          # Multi-LLM provider abstraction
 │   │   ├── vault.ts              # File System Access API interface
-│   │   ├── browser.ts            # Playwright control bridge
+│   │   ├── browserProxy.ts     # Browser fetch/CORS-proxy bridge for web tools
+│   │   ├── browserDetection.ts # Browser capability detection (File System Access)
 │   │   ├── memory.ts             # Layered memory orchestrator
 │   │   └── toolLeveling.ts       # Tool XP and rank progression math
 │   ├── components/               # 40+ modular React components
@@ -96,7 +97,7 @@ Slime-AI/
 ## 🛠️ Getting Started
 
 ### Prerequisites
-* **Node.js** (v18 or higher)
+* **Node.js** (v20.19+ or v22.12+ — see `engines` in `package.json`; `.nvmrc` pins 20)
 * **Python** (v3.10 or higher)
 * **Local LLM Engine** (Ollama or LM Studio, optional but highly recommended)
 

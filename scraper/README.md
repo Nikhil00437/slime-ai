@@ -74,7 +74,7 @@ Set `SCRAPER_API_TOKEN` to require the `X-API-Token` header on `/scrape` and `/s
 The server binds to 127.0.0.1:11235 by default. To expose it:
 1. Set `SCRAPER_API_TOKEN` to a long random value and `SCRAPER_REQUIRE_AUTH=1`.
 2. Bind `HOST=0.0.0.0` and terminate TLS at a reverse proxy (Caddy/nginx); forward the `X-API-Token` header and set `ALLOWED_ORIGINS` to the app origin.
-3. Point the client at the public URL (the WebScraper Crawl4AI API URL or the docker-compose `SCRAPER_API_URL`).
+3. Point the client at the public URL: set the Crawl4AI API URL in Settings (`crawl4aiUrl`, default `http://localhost:11235`) to the public base URL of the server.
 4. `/health` and `/docs` remain unauthenticated by design; everything else requires the token.
 
 ## Troubleshooting

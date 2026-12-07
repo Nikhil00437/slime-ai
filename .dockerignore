@@ -1,0 +1,27 @@
+# Build context for the frontend Dockerfile (repo root).
+# Keep secrets and heavy/generated trees out of the context and image layers.
+.git
+.env
+.env.*
+node_modules
+dist
+build
+coverage
+.vercel
+.agents
+.bombadil
+test-results
+slime-ai
+slime-ai-cpp
+src-native
+third_party
+scraper
+electron/out
+test-e2e
+docs
+landing_page
+__pycache__
+*.pyc
+*.log
+art-preview.png
+challenger2_out.txt
