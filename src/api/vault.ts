@@ -19,6 +19,7 @@ import {
   conversationFileName,
   externalizeAttachments,
   inlineAttachments,
+  isSafeAttachmentPath,
 } from './conversation/serializer';
 
 const TRASH_FOLDER = '.trash';
@@ -453,6 +454,7 @@ async function writeBlobToVault(
   path: string,
   dataUrl: string
 ): Promise<void> {
+  if (!isSafeAttachmentPath(path)) return;
   const segments = path.split('/');
   let dir = handle;
   for (let i = 0; i < segments.length - 1; i++) {
@@ -468,6 +470,7 @@ async function readBlobFromVault(
   handle: FileSystemDirectoryHandle,
   path: string
 ): Promise<ArrayBuffer | null> {
+  if (!isSafeAttachmentPath(path)) return null;
   const segments = path.split('/');
   try {
     let dir = handle;
@@ -511,8 +514,16 @@ async function parkCorruptFileFSA(
 
 export async function saveConversationToVault(conv: Conversation): Promise<boolean> {
   // Extract embedded image data-URLs into the attachments folder first,
-  // so chat markdown stays small and readable.
-  const { conv: stripped, blobs } = externalizeAttachments(conv);
+  // so chat markdown stays small and readable. externalizeAttachments
+  // validates the conversation id before any blob path is built or written.
+  let stripped: Conversation;
+  let blobs: ReturnType<typeof externalizeAttachments>['blobs'];
+  try {
+    ({ conv: stripped, blobs } = externalizeAttachments(conv));
+  } catch (err) {
+    console.error('[Vault] Refusing to save conversation with unsafe id:', conv.id, err);
+    return false;
+  }
 
   // Handle fallback mode (IndexedDB)
   if (currentVaultState.isFallbackMode && indexedDBVault) {

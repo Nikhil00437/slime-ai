@@ -83,6 +83,26 @@ describe('VaultStore (Node fs)', () => {
     expect(await store.loadConversation('c1')).toBeNull();
   });
 
+  it('does not load or delete a different conversation via a suffix id', async () => {
+    await store.init();
+    await store.saveConversation(makeConversation('x-1', 'Owner'));
+
+    expect(await store.loadConversation('1')).toBeNull();
+    expect(await store.deleteConversation('1')).toBe(false);
+    expect(await store.loadConversation('x-1')).not.toBeNull();
+  });
+
+  it('rejects unsafe ids on load/delete without touching files', async () => {
+    await store.init();
+    await store.saveConversation(makeConversation('c1', 'First'));
+
+    for (const id of ['', '..', '../../escape']) {
+      expect(await store.loadConversation(id)).toBeNull();
+      expect(await store.deleteConversation(id)).toBe(false);
+    }
+    expect(await store.loadConversation('c1')).not.toBeNull();
+  });
+
   it('refuses to save a conversation whose id could escape the chats directory', async () => {
     await store.init();
     for (const id of ['../../escape', '..\\..\\escape', '..', '.']) {

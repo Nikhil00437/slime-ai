@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { Conversation, ChatMessage, ProviderType } from '../../types';
 import {
   externalizeAttachments,
@@ -251,5 +251,91 @@ Hello world
     expect(parsed!.messages).toHaveLength(1);
     expect(parsed!.messages[0].timestamp).toBeGreaterThanOrEqual(before);
     expect(parsed!.messages[0].timestamp).toBeLessThanOrEqual(after);
+  });
+});
+
+describe('round-trip fidelity', () => {
+  it('round-trips sidebarData as an object', () => {
+    const conv = makeConversation([makeMessage()]);
+    conv.sidebarData = { activeBlock: 'thinking', note: 'keep me' };
+
+    const parsed = markdownToConversation(conversationToMarkdown(conv), 'x.md');
+
+    expect(parsed!.sidebarData).toEqual({ activeBlock: 'thinking', note: 'keep me' });
+  });
+
+  it('preserves message ids so forkPointMessageId does not dangle', () => {
+    const conv = makeConversation([
+      makeMessage({ id: 'm1' }),
+      makeMessage({ id: 'm2', role: 'assistant', content: 'answer' }),
+    ]);
+    conv.parentId = 'parent-1';
+    conv.forkPointMessageId = 'm1';
+    conv.branchDepth = 1;
+
+    const parsed = markdownToConversation(conversationToMarkdown(conv), 'x.md');
+
+    expect(parsed!.messages.map((m) => m.id)).toEqual(['m1', 'm2']);
+    expect(parsed!.forkPointMessageId).toBe('m1');
+  });
+
+  it('round-trips titles containing newlines and quotes', () => {
+    const conv = makeConversation([makeMessage()]);
+    conv.title = 'Line one\nLine two "quoted"';
+
+    const parsed = markdownToConversation(conversationToMarkdown(conv), 'x.md');
+
+    expect(parsed!.title).toBe('Line one\nLine two "quoted"');
+  });
+
+  it('round-trips nested tool-call and thinking JSON without residue', () => {
+    const toolCalls = [
+      { id: 'call-1', type: 'function', function: { name: 'bash', arguments: '{"items":[1,[2,3]]}' } },
+    ];
+    const thinking = { steps: [{ labels: ['a'] }] };
+    const conv = makeConversation([
+      makeMessage({
+        id: 'a1',
+        role: 'assistant',
+        content: 'answer',
+        toolCalls: toolCalls as never,
+        assistantSidebar: { activeBlock: 'thinking', thinking } as never,
+      }),
+    ]);
+
+    const parsed = markdownToConversation(conversationToMarkdown(conv), 'x.md');
+
+    expect(parsed!.messages[0].toolCalls).toEqual(toolCalls);
+    expect(parsed!.messages[0].assistantSidebar?.thinking).toEqual(thinking);
+    expect(parsed!.messages[0].content).toBe('answer');
+  });
+});
+
+describe('attachment path safety', () => {
+  it('rejects unsafe conversation ids when building blob paths', () => {
+    const conv = makeConversation([
+      makeMessage({
+        attachments: [{ type: 'image', name: 'photo.png', url: dataUrl, mimeType: 'image/png' }],
+      }),
+    ]);
+    conv.id = '../../escape';
+
+    expect(() => externalizeAttachments(conv)).toThrow();
+  });
+
+  it('does not resolve attachment paths that escape attachments/', async () => {
+    const conv = makeConversation([
+      makeMessage({
+        attachments: [
+          { type: 'image', name: 'x.png', url: 'attachments/../../chats/secret.png', mimeType: 'image/png' },
+        ],
+      }),
+    ]);
+    const read = vi.fn(async () => 'data:image/png;base64,AAAA');
+
+    const out = await inlineAttachments(conv, read);
+
+    expect(read).not.toHaveBeenCalled();
+    expect(out.messages[0].attachments?.[0].url).toBe('attachments/../../chats/secret.png');
   });
 });

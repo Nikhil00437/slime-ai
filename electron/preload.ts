@@ -53,8 +53,10 @@ const api = {
   toggleMaximizeWindow: (): void => ipcRenderer.send(IPC.WINDOW_MAXIMIZE_TOGGLE),
   closeWindow: (): void => ipcRenderer.send(IPC.WINDOW_CLOSE),
   isWindowMaximized: (): Promise<boolean> => ipcRenderer.invoke(IPC.WINDOW_IS_MAXIMIZED),
-  onWindowMaximizedChanged: (cb: (maximized: boolean) => void): void => {
-    ipcRenderer.on(IPC.WINDOW_MAXIMIZED_CHANGED, (_e, maximized: boolean) => cb(maximized));
+  onWindowMaximizedChanged: (cb: (maximized: boolean) => void): (() => void) => {
+    const listener = (_e: unknown, maximized: boolean) => cb(maximized);
+    ipcRenderer.on(IPC.WINDOW_MAXIMIZED_CHANGED, listener);
+    return () => ipcRenderer.removeListener(IPC.WINDOW_MAXIMIZED_CHANGED, listener);
   },
 
   // Subscriptions (main -> renderer)

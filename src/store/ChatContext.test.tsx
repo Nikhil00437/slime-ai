@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ProviderProvider, useProviders } from './ProviderContext';
 import { ConversationProvider, useConversations } from './ConversationContext';
 import { SettingsProvider } from './SettingsContext';
@@ -30,6 +30,19 @@ const TEST_PROVIDERS: Provider[] = [
     status: 'connected',
   },
 ];
+
+const vaultSaveMock = vi.hoisted(() => ({
+  save: vi.fn(async (_conv: unknown) => true),
+  connected: false,
+}));
+vi.mock('../api/vault', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/vault')>();
+  return {
+    ...actual,
+    saveConversationToVault: vaultSaveMock.save,
+    isVaultConnected: () => vaultSaveMock.connected,
+  };
+});
 
 // Mock retry delays so tests run immediately without timers
 vi.mock('../api/retry', async (importOriginal) => {
@@ -84,6 +97,7 @@ function TestChatComponent({ autoSelectFirstConv = true }: { autoSelectFirstConv
   const chat = useChat();
   const conv = useConversations();
   const prov = useProviders();
+  const firstStopStreamingRef = useRef(chat.stopStreaming);
 
   useEffect(() => {
     if (!prov.activeModel) {
@@ -103,6 +117,7 @@ function TestChatComponent({ autoSelectFirstConv = true }: { autoSelectFirstConv
   return (
     <div>
       <span data-testid="isStreaming">{chat.isStreaming ? 'true' : 'false'}</span>
+      <span data-testid="stopStreamingStable">{firstStopStreamingRef.current === chat.stopStreaming ? 'true' : 'false'}</span>
       <span data-testid="isLoading">{chat.isLoading ? 'true' : 'false'}</span>
       <span data-testid="statusText">{chat.statusText || 'none'}</span>
       <span data-testid="pendingCount">{chat.pendingMessageCount}</span>
@@ -190,6 +205,14 @@ function TestChatComponent({ autoSelectFirstConv = true }: { autoSelectFirstConv
       <button onClick={() => chat.handleToolApprove(['tc-1'])}>Approve Tool</button>
       <button onClick={() => chat.handleToolDeny()}>Deny Tool</button>
       <button onClick={() => conv.createConversation('llama3:8b', 'ollama')}>Create Conv</button>
+      <button
+        onClick={() => {
+          const second = conv.conversations[1];
+          if (second) conv.setActiveConversation(second.id);
+        }}
+      >
+        Select Second Conv
+      </button>
     </div>
   );
 }
@@ -584,6 +607,96 @@ describe('ChatContext', () => {
     });
   });
 
+  it('keeps queued messages when re-send fails with a non-network error', async () => {
+    mockStreamChatBehavior = async (args) => {
+      args.callbacks?.onError?.('Failed to fetch (offline)');
+    };
+
+    const initialConv: Conversation = {
+      id: 'conv-1',
+      title: 'Initial',
+      messages: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      modelId: 'llama3:8b',
+      provider: 'ollama',
+      isPinned: false,
+    };
+    renderChatTestTree([initialConv]);
+    await waitFor(() => {
+      expect(screen.getByTestId('activeId').textContent).toBe('conv-1');
+    });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByText('Send Message'));
+    await waitFor(() => {
+      expect(screen.getByTestId('pendingCount').textContent).toBe('1');
+    });
+    const queuedId = getPendingMessages()[0].id;
+
+    let attempted = false;
+    mockStreamChatBehavior = async (args) => {
+      attempted = true;
+      args.callbacks?.onError?.('API error (500): server exploded');
+    };
+
+    await user.click(screen.getByText('Flush Queue'));
+    await waitFor(() => {
+      expect(attempted).toBe(true);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(screen.getByTestId('pendingCount').textContent).toBe('1');
+    expect(getPendingMessages()[0]?.id).toBe(queuedId);
+  });
+
+  it('auto-saves the active conversation, not conversations[0]', async () => {
+    vaultSaveMock.save.mockClear();
+    vaultSaveMock.connected = true;
+    try {
+      const makeConv = (id: string): Conversation => ({
+        id,
+        title: id,
+        messages: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        modelId: 'llama3:8b',
+        provider: 'ollama',
+        isPinned: false,
+      });
+      renderChatTestTree([makeConv('conv-new'), makeConv('conv-old')]);
+      await waitFor(() => {
+        expect(screen.getByTestId('activeId').textContent).toBe('conv-new');
+      });
+
+      const user = userEvent.setup();
+      await user.click(screen.getByText('Select Second Conv'));
+      await waitFor(() => {
+        expect(screen.getByTestId('activeId').textContent).toBe('conv-old');
+      });
+
+      mockStreamChatBehavior = async (args) => {
+        args.callbacks?.onChunk?.('saved reply');
+        await args.callbacks?.onComplete?.();
+      };
+      await user.click(screen.getByText('Send Message'));
+
+      await waitFor(
+        () => {
+          expect(vaultSaveMock.save).toHaveBeenCalled();
+          const savedIds = vaultSaveMock.save.mock.calls.map((c) => (c[0] as Conversation).id);
+          expect(savedIds[savedIds.length - 1]).toBe('conv-old');
+        },
+        { timeout: 4500 }
+      );
+    } finally {
+      vaultSaveMock.connected = false;
+      vaultSaveMock.save.mockClear();
+    }
+  });
+
   it('flushes pending messages on window online event', async () => {
     mockStreamChatBehavior = async (args) => {
       args.callbacks?.onError?.('Failed to fetch (offline)');
@@ -667,6 +780,35 @@ describe('ChatContext', () => {
       expect(messages.textContent).not.toContain('It is 5');
     });
     expect(screen.getByTestId('messageCount').textContent).toBe('2');
+  });
+
+  it('keeps stopStreaming identity stable across conversation switches', async () => {
+    const initialConv: Conversation = {
+      id: 'conv-1',
+      title: 'Test',
+      messages: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      modelId: 'llama3:8b',
+      provider: 'ollama',
+      isPinned: false,
+    };
+    renderChatTestTree([initialConv]);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('activeId').textContent).toBe('conv-1');
+      expect(screen.getByTestId('stopStreamingStable').textContent).toBe('true');
+    });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByText('Create Conv'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('activeId').textContent).not.toBe('conv-1');
+    });
+    // ChatPanel's unmount cleanup depends on this identity: if it changes on
+    // switch, the cleanup fires and aborts the in-flight stream.
+    expect(screen.getByTestId('stopStreamingStable').textContent).toBe('true');
   });
 
   it('edits last message and resends via editLastMessage', async () => {
@@ -788,6 +930,48 @@ describe('ChatContext', () => {
       const compareEl = screen.getByTestId('compare-1');
       expect(compareEl.textContent).toContain('Challenger model explanation');
     });
+  });
+
+  it('stopStreaming prevents late compare chunks from resurrecting the streaming flag', async () => {
+    const existingMessages: ChatMessage[] = [
+      { id: 'm-user-1', role: 'user', content: 'Explain quantum computing', timestamp: 1000, model: 'llama3:8b', provider: 'ollama' },
+      { id: 'm-asst-1', role: 'assistant', content: 'Quantum computing is...', timestamp: 1001, isStreaming: false, model: 'llama3:8b', provider: 'ollama' },
+    ];
+    const initialConv: Conversation = {
+      id: 'conv-1',
+      title: 'Compare Test',
+      messages: existingMessages,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      modelId: 'llama3:8b',
+      provider: 'ollama',
+      isPinned: false,
+    };
+    renderChatTestTree([initialConv]);
+    await waitFor(() => {
+      expect(screen.getByTestId('activeId').textContent).toBe('conv-1');
+    });
+
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    mockStreamChatBehavior = async (args) => {
+      await gate;
+      args.callbacks?.onChunk?.('late chunk');
+    };
+
+    const user = userEvent.setup();
+    await user.click(screen.getByText('Compare Model'));
+    await waitFor(() => {
+      const parsed = JSON.parse(screen.getByTestId('compare-1').textContent || '{}');
+      expect(parsed['llama3:8b']?.isStreaming).toBe(true);
+    });
+
+    await user.click(screen.getByText('Stop Streaming'));
+    await act(async () => { release(); });
+
+    const parsed = JSON.parse(screen.getByTestId('compare-1').textContent || '{}');
+    expect(parsed['llama3:8b']?.isStreaming).toBe(false);
+    expect(parsed['llama3:8b']?.content ?? '').not.toContain('late chunk');
   });
 
   it('verifies zero snapshot serialization regression during turn loop', async () => {

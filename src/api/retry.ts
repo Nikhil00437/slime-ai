@@ -102,10 +102,20 @@ export async function withTimeout<T>(
   timeoutMs: number,
   timeoutError?: string
 ): Promise<T> {
-  const timeoutPromise = new Promise<T>((_, reject) =>
-    setTimeout(() => reject(new Error(timeoutError || `Request timeout after ${timeoutMs}ms`)), timeoutMs)
-  );
-  return Promise.race([promise, timeoutPromise]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<T>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(timeoutError || `Request timeout after ${timeoutMs}ms`)),
+      timeoutMs
+    );
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    // Clear on settle so successful calls don't leave a live timer behind
+    // (it would reject into a settled race on every request, e.g. 120s deep).
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**

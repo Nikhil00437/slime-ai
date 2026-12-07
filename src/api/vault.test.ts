@@ -9,7 +9,9 @@
  * `hasFileSystemAccess` check before showing the
  * "Connect Vault" button).
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, beforeAll } from 'vitest';
+import 'fake-indexeddb/auto';
+import type { Conversation } from '../types';
 import {
   getVaultState,
   isVaultConnected,
@@ -20,7 +22,10 @@ import {
   getVaultName,
   getVaultStorageInfo,
   vaultRegistryNames,
+  initVault,
+  saveConversationToVault,
 } from './vault';
+import { getIndexedDBVault } from './vaultFallback';
 
 describe('vault — initial state and getters', () => {
   beforeEach(() => {
@@ -87,5 +92,45 @@ describe('vaultRegistryNames — multi-vault registry dedupe', () => {
 
   it('returns an empty list for an empty registry', () => {
     expect(vaultRegistryNames([])).toEqual([]);
+  });
+});
+
+describe('vault — attachment writes validate the conversation id first', () => {
+  beforeAll(async () => {
+    await initVault();
+  });
+
+  it('does not write blobs for an unsafe conversation id', async () => {
+    const conv = {
+      id: '../../escape',
+      title: 'Evil',
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          content: 'hi',
+          model: '',
+          provider: 'ollama',
+          timestamp: 1700000000000,
+          attachments: [
+            {
+              type: 'image',
+              name: 'photo.png',
+              url: 'data:image/png;base64,iVBORw0KGgo=',
+              mimeType: 'image/png',
+            },
+          ],
+        },
+      ],
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+      modelId: 'llama3:8b',
+      provider: 'ollama',
+    } as unknown as Conversation;
+
+    expect(await saveConversationToVault(conv)).toBe(false);
+    const vault = getIndexedDBVault();
+    expect(vault).not.toBeNull();
+    expect(await vault!.readFile('attachments/../../escape/photo.png')).toBeNull();
   });
 });

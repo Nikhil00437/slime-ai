@@ -26,7 +26,7 @@ export const TitleBar: React.FC = () => {
   useEffect(() => {
     if (!isElectron) return;
     window.slime!.isWindowMaximized().then(setIsMaximized).catch(() => undefined);
-    window.slime!.onWindowMaximizedChanged(setIsMaximized);
+    return window.slime!.onWindowMaximizedChanged(setIsMaximized);
   }, [isElectron]);
 
   const accent = settings.accentColor || '#22c55e';

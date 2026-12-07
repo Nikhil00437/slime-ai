@@ -43,6 +43,57 @@ export function formatDate(timestamp: number): string {
   return new Date(timestamp).toISOString().split('T')[0];
 }
 
+/** Quote a frontmatter string value so embedded quotes/newlines survive a round-trip. */
+function fmString(value: string): string {
+  return JSON.stringify(value);
+}
+
+const MARKER_PREFIXES = [
+  '[sidebar:',
+  '[thinking:',
+  '[processing:',
+  '[coding:',
+  '[toolCalls:',
+  '[toolCallId:',
+  '[compareResponses:',
+  '[id:',
+];
+
+/** Raw value of a `[marker: value]` line (value runs to the last `]` on the line). */
+function markerLineValue(sectionContent: string, marker: string): string | undefined {
+  const prefix = `[${marker}:`;
+  for (const line of sectionContent.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith(prefix)) {
+      const end = trimmed.lastIndexOf(']');
+      return trimmed.slice(prefix.length, end === -1 ? undefined : end).trim();
+    }
+  }
+  return undefined;
+}
+
+function parseMarkerJson(sectionContent: string, marker: string): unknown {
+  const raw = markerLineValue(sectionContent, marker);
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Remove whole marker lines (JSON-safe: nested `]` inside a marker line stays intact). */
+function stripMarkerLines(content: string): string {
+  return content
+    .split('\n')
+    .filter((line) => {
+      const trimmed = line.trim();
+      return !MARKER_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+    })
+    .join('\n')
+    .trim();
+}
+
 export function conversationToMarkdown(conv: Conversation): string {
   // Extract all unique model IDs from messages (only for assistant messages)
   const modelIds = [...new Set(
@@ -52,9 +103,9 @@ export function conversationToMarkdown(conv: Conversation): string {
   )];
 
   const frontmatterLines = [
-    `id: "${conv.id}"`,
-    `title: "${conv.title}"`,
-    `model: "${conv.modelId}"`,
+    `id: ${fmString(conv.id)}`,
+    `title: ${fmString(conv.title)}`,
+    `model: ${fmString(conv.modelId)}`,
     `formatVersion: ${FORMAT_VERSION}`,
   ];
 
@@ -63,7 +114,7 @@ export function conversationToMarkdown(conv: Conversation): string {
   }
 
   frontmatterLines.push(
-    `provider: "${conv.provider}"`,
+    `provider: ${fmString(conv.provider)}`,
     `createdAt: ${conv.createdAt}`,
     `updatedAt: ${conv.updatedAt}`
   );
@@ -71,8 +122,8 @@ export function conversationToMarkdown(conv: Conversation): string {
   // Fork lineage so branches survive vault round-trips.
   if (conv.parentId) {
     frontmatterLines.push(
-      `parentId: "${conv.parentId}"`,
-      `forkPointMessageId: "${conv.forkPointMessageId ?? ''}"`,
+      `parentId: ${fmString(conv.parentId)}`,
+      `forkPointMessageId: ${fmString(conv.forkPointMessageId ?? '')}`,
       `branchDepth: ${conv.branchDepth ?? 1}`
     );
   }
@@ -82,7 +133,7 @@ export function conversationToMarkdown(conv: Conversation): string {
   }
 
   if (conv.ragKnowledgeBaseId) {
-    frontmatterLines.push(`ragKnowledgeBaseId: "${conv.ragKnowledgeBaseId}"`);
+    frontmatterLines.push(`ragKnowledgeBaseId: ${fmString(conv.ragKnowledgeBaseId)}`);
   }
 
   if (conv.agentSteps && conv.agentSteps.length > 0) {
@@ -112,6 +163,13 @@ export function conversationToMarkdown(conv: Conversation): string {
     const time = formatTimestamp(msg.timestamp);
     lines.push(`## ${role} (${time})`);
     lines.push('');
+
+    // Persist the message id so forkPointMessageId and tool references
+    // survive a vault round-trip instead of dangling at regenerated ids.
+    if (msg.id) {
+      lines.push(`[id: ${msg.id}]`);
+      lines.push('');
+    }
 
     if (msg.attachments && msg.attachments.length > 0) {
       for (const att of msg.attachments) {
@@ -174,17 +232,9 @@ export function conversationToMarkdown(conv: Conversation): string {
  */
 export function conversationToObsidian(conv: Conversation): string {
   const md = conversationToMarkdown(conv);
-  return md
-    // `![name](url)` → `![[name]]` (Obsidian embeds by filename)
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '![[$1]]')
-    // Drop Slime-only inline markers
-    .replace(/\[toolCalls:.*?\]/gs, '')
-    .replace(/\[toolCallId:.*?\]/gs, '')
-    .replace(/\[sidebar:.*?\]/gs, '')
-    .replace(/\[thinking:.*?\]/gs, '')
-    .replace(/\[processing:.*?\]/gs, '')
-    .replace(/\[coding:.*?\]/gs, '')
-    .replace(/\[compareResponses:.*?\]/gs, '')
+  // `![name](url)` → `![[name]]` wikilinks; marker lines dropped whole so
+  // nested JSON brackets cannot leave residue behind.
+  return stripMarkerLines(md.replace(/!\[([^\]]*)\]\([^)]+\)/g, '![[$1]]'))
     .replace(/\n{3,}/g, '\n\n')
     .trim() + '\n';
 }
@@ -205,10 +255,15 @@ export function markdownToConversation(
       const key = line.slice(0, colonIdx).trim();
       let value = line.slice(colonIdx + 1).trim();
 
-      if (value.startsWith('"') && value.endsWith('"')) {
-        value = value.slice(1, -1);
-      } else if (value.startsWith('[')) {
-        // Handle JSON array for models field
+      if (value.startsWith('"')) {
+        try {
+          value = JSON.parse(value) as string;
+        } catch {
+          // Legacy hand-quoted values with raw inner quotes.
+          if (value.endsWith('"') && value.length >= 2) value = value.slice(1, -1);
+        }
+      } else if (value.startsWith('[') || value.startsWith('{')) {
+        // JSON array/object fields (models, agentSteps, sidebarData)
         try {
           (frontmatter as Record<string, unknown>)[key] = JSON.parse(value);
           continue;
@@ -259,28 +314,14 @@ export function markdownToConversation(
 
         const sectionContent = match[4].trim();
 
-        // Extract sidebar data if present
+        // Extract sidebar data if present (line-based: nested JSON-safe)
         let assistantSidebar: any;
         if (sectionContent.includes('[sidebar:')) {
-          const sidebarMatch = sectionContent.match(/\[sidebar:\s*([^\]]+)\]/);
-          if (sidebarMatch) {
-            const blockType = sidebarMatch[1].trim() as SidebarBlockType;
-            const thinkingMatch = sectionContent.includes('[thinking:') ? sectionContent.match(/\[thinking:\s*({[\s\S]*?})\]/s) : null;
-            const processingMatch = sectionContent.includes('[processing:') ? sectionContent.match(/\[processing:\s*({[\s\S]*?})\]/s) : null;
-            const codingMatch = sectionContent.includes('[coding:') ? sectionContent.match(/\[coding:\s*({[\s\S]*?})\]/s) : null;
-
-            let thinkingObj: any;
-            if (thinkingMatch) {
-              try { thinkingObj = JSON.parse(thinkingMatch[1].trim()); } catch {}
-            }
-            let processingObj: any;
-            if (processingMatch) {
-              try { processingObj = JSON.parse(processingMatch[1].trim()); } catch {}
-            }
-            let codingObj: any;
-            if (codingMatch) {
-              try { codingObj = JSON.parse(codingMatch[1].trim()); } catch {}
-            }
+          const blockType = markerLineValue(sectionContent, 'sidebar') as SidebarBlockType | undefined;
+          if (blockType) {
+            const thinkingObj = parseMarkerJson(sectionContent, 'thinking') as any;
+            const processingObj = parseMarkerJson(sectionContent, 'processing') as any;
+            const codingObj = parseMarkerJson(sectionContent, 'coding') as any;
 
             assistantSidebar = {
               activeBlock: blockType,
@@ -294,39 +335,24 @@ export function markdownToConversation(
         // Extract toolCalls if present (handles both objects and arrays)
         let toolCalls: any[] | undefined;
         if (sectionContent.includes('[toolCalls:')) {
-          const toolCallsMatch = sectionContent.match(/\[toolCalls:\s*([\s\S]*?)\](?:\r?\n|$)/);
-          if (toolCallsMatch) {
-            try {
-              const parsed = JSON.parse(toolCallsMatch[1].trim());
-              // Ensure it's an array
-              toolCalls = Array.isArray(parsed) ? parsed : [parsed];
-            } catch {
-              // Invalid JSON, ignore
-            }
+          const parsed = parseMarkerJson(sectionContent, 'toolCalls');
+          if (parsed !== undefined) {
+            toolCalls = Array.isArray(parsed) ? parsed : [parsed];
           }
         }
 
         // Extract toolCallId if present
-        let toolCallId: string | undefined;
-        if (sectionContent.includes('[toolCallId:')) {
-          const toolCallIdMatch = sectionContent.match(/\[toolCallId:\s*([^\]]+)\]/);
-          if (toolCallIdMatch) {
-            toolCallId = toolCallIdMatch[1].trim();
-          }
-        }
+        const toolCallId = markerLineValue(sectionContent, 'toolCallId');
 
         // Extract compareResponses if present
         let compareResponses: any;
         if (sectionContent.includes('[compareResponses:')) {
-          const compareMatch = sectionContent.match(/\[compareResponses:\s*([\s\S]*?)\](?:\r?\n|$)/);
-          if (compareMatch) {
-            try {
-              compareResponses = JSON.parse(compareMatch[1].trim());
-            } catch {
-              // ignore
-            }
-          }
+          const parsedCompare = parseMarkerJson(sectionContent, 'compareResponses');
+          if (parsedCompare !== undefined) compareResponses = parsedCompare;
         }
+
+        // Persisted message id (older vault files fall back to a generated id)
+        const messageId = markerLineValue(sectionContent, 'id');
 
         // Reconstruct attachments from markdown so the vault can resolve
         // relative `attachments/...` paths back to data URLs. Images are
@@ -367,13 +393,8 @@ export function markdownToConversation(
           }
         }
 
-        // Remove the sidebar, toolCalls, compareResponses, and toolCallId markers from content
-        let cleanContent = contentWithAttachments;
-        if (cleanContent.includes('[')) {
-          cleanContent = cleanContent
-            .replace(/\[(?:sidebar:\s*[^\]]+|thinking:\s*[\s\S]*?|processing:\s*[\s\S]*?|coding:\s*[\s\S]*?|toolCalls:\s*[\s\S]*?|toolCallId:\s*[^\]]+|compareResponses:\s*[\s\S]*?)\](?:\r?\n)?/g, '')
-            .trim();
-        }
+        // Remove marker lines whole (nested JSON brackets stay intact)
+        const cleanContent = stripMarkerLines(contentWithAttachments);
 
         const parsedTimestamp = match[3] ? new Date(match[3]).getTime() : NaN;
         const msgTimestamp = isNaN(parsedTimestamp)
@@ -381,7 +402,7 @@ export function markdownToConversation(
           : parsedTimestamp;
 
         messages.push({
-          id: `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          id: messageId || `msg-${Date.now()}-${Math.random().toString(36).slice(2)}`,
           role,
           content: cleanContent,
           model: messageModel,
@@ -464,9 +485,20 @@ export interface AttachmentBlob {
  * relative path marker. Returns the detached blobs so the caller can
  * write them to disk. Never mutates the input.
  */
+/** True for vault-relative attachment paths that stay inside `attachments/`. */
+export function isSafeAttachmentPath(path: unknown): path is string {
+  if (typeof path !== 'string' || !path.startsWith('attachments/')) return false;
+  return path
+    .split('/')
+    .every((segment) => segment.length > 0 && segment !== '.' && segment !== '..');
+}
+
 export function externalizeAttachments(
   conv: Conversation,
 ): { conv: Conversation; blobs: AttachmentBlob[] } {
+  // Blob paths embed the conversation id (`attachments/<id>/<name>`), so an
+  // unsafe id must fail here — before any caller writes the blobs.
+  assertSafeConversationId(conv.id);
   const blobs: AttachmentBlob[] = [];
   const messages = conv.messages.map((msg) => {
     if (!msg.attachments || msg.attachments.length === 0) return msg;
@@ -501,7 +533,7 @@ export async function inlineAttachments(
     }
     const attachments = [];
     for (const att of msg.attachments) {
-      if (att.url && att.url.startsWith('attachments/')) {
+      if (att.url && isSafeAttachmentPath(att.url)) {
         const dataUrl = await read(att.url, att.mimeType || 'application/octet-stream');
         attachments.push(dataUrl ? { ...att, url: dataUrl } : att);
       } else {

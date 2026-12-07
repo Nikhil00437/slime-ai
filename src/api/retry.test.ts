@@ -101,6 +101,19 @@ describe('retry', () => {
       expect(result).toBe('ok');
     });
 
+    it('clears the timer after the promise settles', async () => {
+      vi.useFakeTimers();
+      try {
+        await expect(withTimeout(Promise.resolve('ok'), 1000)).resolves.toBe('ok');
+        expect(vi.getTimerCount()).toBe(0);
+
+        await expect(withTimeout(Promise.reject(new Error('boom')), 1000)).rejects.toThrow('boom');
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('rejects when timeout exceeded', async () => {
       const slow = new Promise(resolve => setTimeout(() => resolve('late'), 200));
       await expect(withTimeout(slow, 50)).rejects.toThrow(/timeout/i);

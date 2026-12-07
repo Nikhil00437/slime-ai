@@ -5,9 +5,23 @@ import {
   conversationToMarkdown,
   markdownToConversation,
   conversationFileName,
+  isSafeConversationId,
 } from './serializer';
 
 const CHATS_FOLDER = 'chats';
+
+/**
+ * Extract the conversation id from a vault file name (`YYYY-MM-DD-<id>.md`).
+ * Exact extraction matters: suffix matching (`-1.md`) would let id `1`
+ * load/delete the file belonging to id `x-1`.
+ */
+function conversationIdFromFileName(name: string): string | null {
+  if (!name.endsWith('.md')) return null;
+  const stem = name.slice(0, -3);
+  if (/^\d{4}-\d{2}-\d{2}-/.test(stem)) return stem.slice(11);
+  const sep = stem.indexOf('-');
+  return sep === -1 ? stem : stem.slice(sep + 1);
+}
 
 export interface VaultStatus {
   connected: boolean;
@@ -88,10 +102,10 @@ export class VaultStore {
   }
 
   async loadConversation(id: string): Promise<Conversation | null> {
-    if (!this.connected) return null;
+    if (!this.connected || !isSafeConversationId(id)) return null;
     try {
       const entries = await fs.readdir(this.chatsDir());
-      const file = entries.find((name) => name.endsWith(`-${id}.md`));
+      const file = entries.find((name) => conversationIdFromFileName(name) === id);
       if (!file) return null;
       const content = await fs.readFile(join(this.chatsDir(), file), 'utf-8');
       return markdownToConversation(content, file);
@@ -102,10 +116,10 @@ export class VaultStore {
   }
 
   async deleteConversation(id: string): Promise<boolean> {
-    if (!this.connected) return false;
+    if (!this.connected || !isSafeConversationId(id)) return false;
     try {
       const entries = await fs.readdir(this.chatsDir());
-      const file = entries.find((name) => name.endsWith(`-${id}.md`));
+      const file = entries.find((name) => conversationIdFromFileName(name) === id);
       if (!file) return false;
       await fs.rm(join(this.chatsDir(), file));
       return true;

@@ -5,6 +5,8 @@ import { app as appPaths } from 'electron';
 import { promises as fs } from 'fs';
 import { IPC } from './lib/ipcChannels';
 import { installNavigationGuard } from './lib/navigationGuard';
+import { installMaximizeNotifier } from './lib/windowTracking';
+import { resolveSidecarRoot } from './lib/sidecarRoot';
 import { VaultStore } from './lib/vaultStore';
 import { runChat, type ChatRequest } from './lib/chatService';
 import { startScraperSidecar, stopScraperSidecar, getScraperStatus } from './lib/scraperSidecar';
@@ -79,6 +81,8 @@ function buildMenu(win: BrowserWindow): void {
 // Vite build (`viteSingleFile`) at dist/index.html. Same UI, same features
 // as the site by construction. The old hand-rolled renderer is gone.
 const SITE_HTML = join(__dirname, '..', '..', '..', 'dist', 'index.html');
+const getSidecarRoot = () =>
+  resolveSidecarRoot({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, moduleDir: __dirname });
 const smokeTest = process.argv.includes('--smoke-test');
 
 function createWindow(): void {
@@ -98,6 +102,7 @@ function createWindow(): void {
   });
 
   installNavigationGuard(win, pathToFileURL(SITE_HTML).href);
+  installMaximizeNotifier(win);
 
   win.loadFile(SITE_HTML).catch((err: unknown) => {
     console.error('[Main] Failed to load dist/index.html. Run `npm run build` first.', err);
@@ -213,7 +218,7 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.SCRAPER_RESTART, async () => {
     stopScraperSidecar();
-    const projectRoot = join(__dirname, '..', '..');
+    const projectRoot = getSidecarRoot();
     return startScraperSidecar(projectRoot);
   });
 
@@ -237,15 +242,8 @@ function registerIpc(): void {
     return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
   });
 
-  // Push maximize-state changes to the renderer so the max/restore
-  // icon can stay in sync.
-  ipcMain.on(IPC.WINDOW_MAXIMIZED_CHANGED, (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    if (!win) return;
-    const notify = () => win.webContents.send(IPC.WINDOW_MAXIMIZED_CHANGED, win.isMaximized());
-    win.on('maximize', notify);
-    win.on('unmaximize', notify);
-  });
+  // Maximize-state pushes are attached once per window in createWindow
+  // (installMaximizeNotifier); subscribing per IPC message leaked listeners.
 }
 
 // Ensure the vault directory exists on first launch.
@@ -256,7 +254,7 @@ app.whenReady().then(async () => {
   createWindow();
 
   // Start scraper sidecar process in background
-  const projectRoot = join(__dirname, '..', '..');
+  const projectRoot = getSidecarRoot();
   startScraperSidecar(projectRoot).catch((err) => {
     console.warn('[Main] Error launching scraper sidecar:', err);
   });

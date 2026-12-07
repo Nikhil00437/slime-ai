@@ -8,6 +8,7 @@ export {
   conversationToMarkdown,
   markdownToConversation,
   conversationFileName,
+  isSafeConversationId,
   formatDate,
   FORMAT_VERSION,
 } from '../../src/api/conversation/serializer';

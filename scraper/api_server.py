@@ -58,6 +58,7 @@ from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
 from crawl4ai.content_filter_strategy import PruningContentFilter
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
+from search_client import search_duckduckgo
 from ssrf_guard import resolve_safe_url, validate_url
 
 
@@ -232,26 +233,6 @@ async def scrape_single_url(url: str, crawler_instance: AsyncWebCrawler) -> dict
             "error": "Internal scraper error.",
             "scraped_at": datetime.now().isoformat(timespec="seconds"),
         }
-
-
-async def search_duckduckgo(query: str, max_results: int = 10) -> list[dict]:
-    """Search DuckDuckGo for URLs."""
-    try:
-        from duckduckgo_search import DDGS
-
-        results = []
-        with DDGS() as ddgs:
-            for r in ddgs.text(query, max_results=max_results):
-                raw_url = r.get("href", r.get("link", ""))
-                try:
-                    safe_url = validate_url(raw_url)
-                    results.append({"title": r.get("title", ""), "url": safe_url, "snippet": r.get("body", "")})
-                except ValueError:
-                    continue  # Skip unsafe search result URLs
-        return results
-    except Exception as e:
-        logger.error(f"DuckDuckGo search error: {e}")
-        return []
 
 
 # Endpoints

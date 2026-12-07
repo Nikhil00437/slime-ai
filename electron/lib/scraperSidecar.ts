@@ -10,6 +10,8 @@ export interface ScraperStatus {
 }
 
 let scraperProcess: ChildProcess | null = null;
+let scraperOwned = false;
+let startPromise: Promise<ScraperStatus> | null = null;
 const SCRAPER_PORT = 11235;
 const SCRAPER_HOST = '127.0.0.1';
 
@@ -19,6 +21,7 @@ const SCRAPER_HOST = '127.0.0.1';
 export function checkScraperHealth(): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get(`http://${SCRAPER_HOST}:${SCRAPER_PORT}/health`, (res) => {
+      res.resume(); // drain the body so the socket can be reused/closed
       resolve(res.statusCode === 200);
     });
     req.on('error', () => resolve(false));
@@ -30,13 +33,24 @@ export function checkScraperHealth(): Promise<boolean> {
 }
 
 /**
- * Start Python Crawl4AI scraper sidecar process
+ * Start Python Crawl4AI scraper sidecar process. Concurrent callers share
+ * the in-flight start so a restart racing app-ready cannot spawn duplicates.
  */
-export async function startScraperSidecar(projectRoot: string): Promise<ScraperStatus> {
-  // If already healthy on port, reuse existing instance
+export function startScraperSidecar(projectRoot: string): Promise<ScraperStatus> {
+  if (startPromise) return startPromise;
+  startPromise = startScraperSidecarInternal(projectRoot).finally(() => {
+    startPromise = null;
+  });
+  return startPromise;
+}
+
+async function startScraperSidecarInternal(projectRoot: string): Promise<ScraperStatus> {
+  // If already healthy on port, reuse existing instance. We did not spawn
+  // it, so we do not own it: stopScraperSidecar must leave it alone.
   const alreadyRunning = await checkScraperHealth();
   if (alreadyRunning) {
     console.log('[ScraperSidecar] Scraper service already running on port', SCRAPER_PORT);
+    scraperOwned = false;
     return { running: true, port: SCRAPER_PORT };
   }
 
@@ -55,6 +69,28 @@ export async function startScraperSidecar(projectRoot: string): Promise<ScraperS
           PORT: String(SCRAPER_PORT),
         },
         stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      // Attach immediately so startup output and an early exit are not missed.
+      scraperOwned = true;
+      proc.stdout?.on('data', (data) => {
+        console.log(`[ScraperSidecar:stdout] ${data.toString().trim()}`);
+      });
+      proc.stderr?.on('data', (data) => {
+        console.warn(`[ScraperSidecar:stderr] ${data.toString().trim()}`);
+      });
+      proc.on('exit', (code, signal) => {
+        console.log(`[ScraperSidecar] Sidecar exited with code ${code}, signal ${signal}`);
+        if (scraperProcess === proc) {
+          scraperProcess = null;
+          scraperOwned = false;
+        }
+      });
+      proc.on('error', () => {
+        if (scraperProcess === proc) {
+          scraperProcess = null;
+          scraperOwned = false;
+        }
       });
 
       const spawnedPromise = new Promise<boolean>((resolve) => {
@@ -89,24 +125,6 @@ export async function startScraperSidecar(projectRoot: string): Promise<ScraperS
     };
   }
 
-  scraperProcess.stdout?.on('data', (data) => {
-    console.log(`[ScraperSidecar:stdout] ${data.toString().trim()}`);
-  });
-
-  scraperProcess.stderr?.on('data', (data) => {
-    console.warn(`[ScraperSidecar:stderr] ${data.toString().trim()}`);
-  });
-
-  scraperProcess.on('exit', (code, signal) => {
-    console.log(`[ScraperSidecar] Sidecar exited with code ${code}, signal ${signal}`);
-    scraperProcess = null;
-  });
-
-  scraperProcess.on('error', (err) => {
-    console.error('[ScraperSidecar] Failed to start sidecar:', err.message);
-    scraperProcess = null;
-  });
-
   // Wait up to 5 seconds for health endpoint to become ready
   for (let i = 0; i < 10; i++) {
     await new Promise((r) => setTimeout(r, 500));
@@ -129,7 +147,9 @@ export async function startScraperSidecar(projectRoot: string): Promise<ScraperS
  * Terminate the Python scraper sidecar process on shutdown
  */
 export function stopScraperSidecar(): void {
-  if (!scraperProcess) return;
+  // Only terminate a process we spawned; an externally started scraper
+  // (healthy on the port before we ran) is left untouched.
+  if (!scraperProcess || !scraperOwned) return;
 
   console.log('[ScraperSidecar] Stopping scraper process...');
   try {
@@ -142,6 +162,7 @@ export function stopScraperSidecar(): void {
     console.warn('[ScraperSidecar] Error terminating scraper sidecar:', e);
   } finally {
     scraperProcess = null;
+    scraperOwned = false;
   }
 }
 

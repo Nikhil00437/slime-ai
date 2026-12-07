@@ -27,7 +27,7 @@ import { enqueueMessage, getPendingMessages, removeMessage, isNetworkError } fro
 import { streamChatCompletion, ToolDefinition, type TokenUsage } from '../api/providers';
 import { checkRateLimit } from '../api/rateLimiter';
 import { validateInputLength, validateApiKey, checkSubmitAllowed, sanitizeInput } from '../api/validation';
-import { checkXss, checkPromptInjection, sanitizePromptVariable } from '../api/sanitization';
+import { checkXss, checkPromptInjection, sanitizePromptInput, sanitizePromptVariable } from '../api/sanitization';
 import { getModelContextWindow, shouldCompactContext, compactConversationContext, compactOnModelSwitch } from '../api/contextCompactor';
 import { getRetryConfig, isRetryableError, calculateRetryDelay } from '../api/retry';
 import { searchMemory, extractMemoryKeywords, loadMemorySettings } from '../api/memory';
@@ -84,7 +84,7 @@ export interface ChatContextType {
     attachments?: Attachment[],
     personalityId?: string,
     conversationIdOverride?: string
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   stopStreaming: () => void;
   regenerateResponse: (messageId: string) => Promise<void>;
   regenerateLastResponse: () => Promise<void>;
@@ -128,24 +128,24 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
   const abortRef = useRef(false);
   const turnAbortControllerRef = useRef<AbortController | null>(null);
+  const compareAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const lastTurnErrorRef = useRef<string | null>(null);
   const approvalResolverRef = useRef<((approved: string[]) => void) | null>(null);
 
   // Abort any in-flight stream when the provider unmounts.
-  useEffect(() => () => turnAbortControllerRef.current?.abort(), []);
+  useEffect(() => () => {
+    turnAbortControllerRef.current?.abort();
+    compareAbortControllersRef.current.forEach((c) => c.abort());
+  }, []);
 
   // Auto-save active conversation to Vault on change
   useEffect(() => {
-    if (conversations.length > 0 && isVaultConnected()) {
-      const timeoutId = setTimeout(() => {
-        const latestConv = conversations[0];
-        if (latestConv) {
-          saveConversationToVault(latestConv).catch(console.error);
-        }
-      }, 2000);
-      return () => clearTimeout(timeoutId);
-    }
-  }, [conversations]);
+    if (!activeConversation || !isVaultConnected()) return;
+    const timeoutId = setTimeout(() => {
+      saveConversationToVault(activeConversation).catch(console.error);
+    }, 2000);
+    return () => clearTimeout(timeoutId);
+  }, [activeConversation]);
 
   // Auto-compact on model switch
   useEffect(() => {
@@ -189,6 +189,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     abortRef.current = true;
     turnAbortControllerRef.current?.abort();
     turnAbortControllerRef.current = null;
+    compareAbortControllersRef.current.forEach((c) => c.abort());
+    compareAbortControllersRef.current.clear();
     setIsLoading(false);
     setStatusText(null);
     if (approvalResolverRef.current) {
@@ -196,33 +198,36 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       approvalResolverRef.current = null;
       setPendingApproval(null);
     }
+    // Clear streaming flags in every conversation, not just the active one:
+    // the user may stop after switching away from the streaming chat. This
+    // also keeps the callback identity stable across switches — ChatPanel's
+    // unmount cleanup depends on it not changing (otherwise switching chats
+    // fires the cleanup and aborts the in-flight stream).
     setConversations((prev) =>
-      prev.map((c) =>
-        c.id === activeConversationId
-          ? {
-              ...c,
-              messages: c.messages.map((m) => {
-                if (m.isStreaming) {
-                  const updated = { ...m, isStreaming: false };
-                  if (updated.compareResponses) {
-                    const clonedCompare = { ...updated.compareResponses };
-                    Object.keys(clonedCompare).forEach((key) => {
-                      clonedCompare[key] = {
-                        ...clonedCompare[key],
-                        isStreaming: false,
-                      };
-                    });
-                    updated.compareResponses = clonedCompare;
-                  }
-                  return updated;
-                }
-                return m;
-              }),
+      prev.map((c) => ({
+        ...c,
+        messages: c.messages.map((m) => {
+          // Compare entries stream while the host message does not, so
+          // compareResponses must be cleared even when m.isStreaming is off.
+          if (m.isStreaming || m.compareResponses) {
+            const updated = { ...m, isStreaming: false };
+            if (updated.compareResponses) {
+              const clonedCompare = { ...updated.compareResponses };
+              Object.keys(clonedCompare).forEach((key) => {
+                clonedCompare[key] = {
+                  ...clonedCompare[key],
+                  isStreaming: false,
+                };
+              });
+              updated.compareResponses = clonedCompare;
             }
-          : c
-      )
+            return updated;
+          }
+          return m;
+        }),
+      }))
     );
-  }, [activeConversationId, setConversations]);
+  }, [setConversations]);
 
   // Durable memory extraction helper
   const extractAndSaveUserInfo = useCallback(
@@ -288,9 +293,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   );
 
   const sendMessage = useCallback(
-    async (content: string, attachments?: Attachment[], personalityId?: string, conversationIdOverride?: string, options?: { reuseUserMessage?: boolean }) => {
+    async (content: string, attachments?: Attachment[], personalityId?: string, conversationIdOverride?: string, options?: { reuseUserMessage?: boolean }): Promise<boolean> => {
       const targetConvId = conversationIdOverride ?? activeConversationId;
-      if (!activeModel || !targetConvId) return;
+      if (!activeModel || !targetConvId) return false;
 
       let turnModel = activeModel;
       if (activeModel.id === 'auto') {
@@ -301,7 +306,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         });
         if (!routed) {
           setError('Auto routing found no enabled models. Enable a provider in Settings.');
-          return;
+          return false;
         }
         turnModel = routed;
       }
@@ -309,13 +314,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const submitCheck = checkSubmitAllowed();
       if (!submitCheck.allowed) {
         setError(submitCheck.error || 'Submit not allowed');
-        return;
+        return false;
       }
 
       const lengthCheck = validateInputLength(content, turnModel.provider);
       if (!lengthCheck.valid) {
         setError(lengthCheck.error || 'Input too long');
-        return;
+        return false;
       }
 
       const activeProvider = providers.find((p) => p.id === turnModel.provider);
@@ -323,14 +328,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         const keyCheck = validateApiKey(activeProvider.apiKey, turnModel.provider);
         if (!keyCheck.valid) {
           setError(keyCheck.error || 'Invalid API key');
-          return;
+          return false;
         }
       }
 
       const rateCheck = checkRateLimit(turnModel.provider);
       if (!rateCheck.allowed) {
         setError(`Rate limit exceeded. Retry in ${Math.ceil((rateCheck.retryAfter || 0) / 1000)}s`);
-        return;
+        return false;
       }
 
       const injectionCheck = checkPromptInjection(content);
@@ -341,7 +346,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const xssCheck = checkXss(content);
       if (!xssCheck.safe) {
         setError('Potentially unsafe content detected. Please revise.');
-        return;
+        return false;
       }
 
       abortRef.current = false;
@@ -353,7 +358,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             .reverse()
             .find((m) => m.role === 'user')
         : undefined;
-      const messageContent = sanitizeInput(content);
+      // Actually strip detected injection constructs (the blocked check above
+      // only warned); sanitizeInput alone would send the payload intact.
+      const messageContent = sanitizePromptInput(sanitizeInput(content));
       const messageAttachments = attachments
         ? attachments.map((a) => ({
             id: a.id,
@@ -409,7 +416,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
       const currentProvider = providers.find((p) => p.id === turnModel.provider);
       if (!currentProvider) {
         setError('Provider not found');
-        return;
+        return false;
       }
 
       const currentConv = conversationsRef.current.find((c) => c.id === targetConvId);
@@ -428,7 +435,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         );
         if (!fileValidation.valid) {
           setError(fileValidation.error || 'Invalid file upload');
-          return;
+          return false;
         }
       }
 
@@ -723,6 +730,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         setPendingMessageCount(getPendingMessages().length);
         setError('Offline — message queued. It will send when you reconnect.');
       }
+      return !turnError;
     },
     [
       activeModel,
@@ -922,6 +930,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
       patch(createPendingCompare(modelId, providerInfo.id));
 
+      const controller = new AbortController();
+      compareAbortControllersRef.current.add(controller);
+
       try {
         const history: ChatMessage[] = slice.history.map((m) => ({
           id: m.id,
@@ -942,6 +953,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           providerInfo.apiKey,
           {
             onChunk: (text: string) => {
+              if (controller.signal.aborted) return;
               accumulated += text;
               const responseTime = Date.now() - startTime;
               patch({
@@ -953,8 +965,11 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               });
             },
             onToolCalls: () => {},
-            onError: (error: string) => patch({ isStreaming: false, error }),
+            onError: (error: string) => {
+              if (!controller.signal.aborted) patch({ isStreaming: false, error });
+            },
             onComplete: async (usage) => {
+              if (controller.signal.aborted) return;
               const responseTime = Date.now() - startTime;
               patch({
                 content: accumulated,
@@ -965,13 +980,19 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                   : 0,
               });
             },
-          }
+          },
+          undefined,
+          undefined,
+          controller.signal,
+          controller
         );
       } catch (err) {
         patch({
           isStreaming: false,
           error: err instanceof Error ? err.message : String(err),
         });
+      } finally {
+        compareAbortControllersRef.current.delete(controller);
       }
     },
     [activeConversation, providers, settings, setConversations]
@@ -1066,6 +1087,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
             const startTime = Date.now();
             let accumulated = '';
+            const controller = new AbortController();
+            compareAbortControllersRef.current.add(controller);
 
             try {
               const history: ChatMessage[] = [
@@ -1090,6 +1113,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                 providerInfo.apiKey,
                 {
                   onChunk: (text: string) => {
+                    if (controller.signal.aborted) return;
                     accumulated += text;
                     const responseTime = Date.now() - startTime;
                     patchModel(modelId, {
@@ -1105,9 +1129,13 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                     });
                   },
                   onToolCalls: () => {},
-                  onError: (error: string) =>
-                    patchModel(modelId, { isStreaming: false, error }),
+                  onError: (error: string) => {
+                    if (!controller.signal.aborted) {
+                      patchModel(modelId, { isStreaming: false, error });
+                    }
+                  },
                   onComplete: async (usage) => {
+                    if (controller.signal.aborted) return;
                     const responseTime = Date.now() - startTime;
                     patchModel(modelId, {
                       content: accumulated,
@@ -1120,13 +1148,19 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
                         : 0,
                     });
                   },
-                }
+                },
+                undefined,
+                undefined,
+                controller.signal,
+                controller
               );
             } catch (err) {
               patchModel(modelId, {
                 isStreaming: false,
                 error: err instanceof Error ? err.message : String(err),
               });
+            } finally {
+              compareAbortControllersRef.current.delete(controller);
             }
           })
         );
@@ -1141,12 +1175,22 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     const pending = getPendingMessages();
     if (pending.length === 0) return;
     for (const msg of pending) {
+      const beforeIds = new Set(getPendingMessages().map((m) => m.id));
+      let sent = false;
       try {
-        await sendMessage(msg.content, msg.attachments, msg.personalityId, msg.conversationId);
-        removeMessage(msg.id);
+        sent = await sendMessage(msg.content, msg.attachments, msg.personalityId, msg.conversationId);
       } catch {
-        // Keep parked for retry
+        sent = false;
       }
+      if (sent) {
+        removeMessage(msg.id);
+      } else if (getPendingMessages().some((m) => !beforeIds.has(m.id))) {
+        // The failed re-send re-enqueued the message under a new id
+        // (network error path inside sendMessage) — drop the superseded copy.
+        removeMessage(msg.id);
+      }
+      // Otherwise the re-send never started or failed non-transiently:
+      // keep the queued copy parked instead of silently dropping it.
     }
     setPendingMessageCount(getPendingMessages().length);
   }, [sendMessage]);
